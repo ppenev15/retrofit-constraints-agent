@@ -11,8 +11,9 @@ GPDO = "https://www.legislation.gov.uk/uksi/2015/596"
 RULES: dict[str, dict] = {
     "LBC": {
         "kind": "law",
-        "text": "Works that affect the character of a listed building (inside or out) need listed building "
-                "consent; permitted development does not remove this requirement.",
+        "text": "Works that affect the character of a listed building as a building of special architectural "
+                "or historic interest - inside or out, including internal wall insulation - need listed "
+                "building consent; permitted development does not remove this requirement.",
         "url": "https://www.legislation.gov.uk/ukpga/1990/9/section/7",
     },
     "ART4": {
@@ -20,6 +21,14 @@ RULES: dict[str, dict] = {
         "text": "An Article 4 direction withdraws the named permitted development rights in its area, so "
                 "those works need a planning application.",
         "url": f"{GPDO}/article/4",
+    },
+    "ART4-SCOPE": {
+        "kind": "law",
+        "text": "An Article 4 direction only withdraws the permitted development rights it names. Oxford's "
+                "city-wide HMO direction withdraws Part 3 Class L (change of use between a dwellinghouse and "
+                "a small HMO); it does not control heat pumps, solar panels or insulation, so it is reported "
+                "as a constraint but not used in retrofit verdicts.",
+        "url": f"{GPDO}/schedule/2/part/3",
     },
     "GPDO-P14": {
         "kind": "law",

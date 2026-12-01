@@ -63,3 +63,26 @@ def test_search_and_unknown_uprn():
     assert homes and all("East Street".lower() in h["address"].lower() for h in homes)
     with pytest.raises(ValueError):
         tools.get_planning_constraints(1)
+
+
+HMO_A4 = "A4:7010009964"   # Oxford city-wide HMO direction (Part 3 Class L only)
+
+
+def test_listed_internal_insulation_needs_consent():
+    out = tools.assess_wall_insulation(LISTED_WALTON)
+    r = out["result"]
+    assert r["internal_wall_insulation"] == "needs_listed_building_consent"
+    assert any("internal wall insulation" in f["claim"] and "NHLE:1047101" in f["cite"] for f in out["facts"])
+    assert all("listed building consent" in o for o in r["options"])
+
+
+def test_hmo_article4_in_lookup_but_not_in_verdicts():
+    k = tools.get_planning_constraints(JERICHO)
+    hmo = [r for r in k["result"]["article_4"]["records"] if r["id"] == HMO_A4]
+    assert hmo and hmo[0]["relevant_to_retrofit"] is False
+    assert any(HMO_A4 in f["cite"] and "RULE:ART4-SCOPE" in f["cite"] for f in k["facts"])
+    for u in (LISTED_WALTON, OSNEY_FZ3, JERICHO):
+        for fn in (tools.assess_heat_pump, tools.assess_solar_pv, tools.assess_wall_insulation):
+            out = fn(u)
+            assert HMO_A4 not in out["citations"]
+            assert not any(HMO_A4 in f["cite"] or "PDR:3L" in f["cite"] for f in out["facts"])

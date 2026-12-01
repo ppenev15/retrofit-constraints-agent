@@ -19,6 +19,8 @@ Rules:
   [CA:44015795] [EPC:0000-0000-0000-0000-0000].
 - Never say a constraint applies without its record id. If a tool says "none_found", say it was not found
   in the dataset checked and cite the DS: id.
+- Article 4 records with "relevant_to_retrofit": false (e.g. Oxford's city-wide HMO direction) may be
+  listed as constraints but must not be used to justify a retrofit verdict.
 - RULE: ids are summaries, not legal advice; say the user should confirm with Oxford City Council.
 - If the home is not found, say so. Do not guess.
 Keep the answer short: a verdict per measure, then constraints, then caveats."""

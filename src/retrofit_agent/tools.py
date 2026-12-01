@@ -24,6 +24,12 @@ from retrofit_agent.rules import rule_citation
 
 LISTED_NEARBY_M = 25.0
 
+# Permitted-development codes whose removal can affect the three retrofit measures:
+# Part 1 house alterations/roof (wall insulation, panels on roofs) and Part 14 renewables.
+# An Article 4 direction removing none of these (e.g. Oxford's city-wide HMO direction, Part 3
+# Class L change of use) is reported as a constraint but excluded from retrofit verdicts (RULE:ART4-SCOPE).
+RETROFIT_PD_CODES = {"1A", "1B", "1C", "14A", "14G", "14H"}
+
 
 @dataclass
 class Evidence:
@@ -188,10 +194,16 @@ def get_planning_constraints(uprn: int) -> dict:
                         "source": "planning.data.gov.uk permitted-development-right", "name": p["name"],
                         "url": f"https://www.planning.data.gov.uk/entity/{p['entity']}"})
                     rights.append({"code": p["reference"], "name": p["name"], "id": pid})
-                out["article_4"]["records"].append({"id": cid, "name": r["name"], "rights_removed": rights})
+                relevant = bool(RETROFIT_PD_CODES & {x["code"] for x in rights})
+                out["article_4"]["records"].append({"id": cid, "name": r["name"], "rights_removed": rights,
+                                                    "relevant_to_retrofit": relevant})
                 ev.fact(f"Covered by {r['name']}, which removes permitted development rights: "
                         + "; ".join(f"{x['code']} {x['name']}" for x in rights),
                         cid, *[x["id"] for x in rights], u)
+                if not relevant:
+                    ev.fact(f"{r['name']} does not control heat pumps, solar panels or wall insulation, so it "
+                            "is not used in retrofit verdicts", cid, *[x["id"] for x in rights],
+                            ev.rule("ART4-SCOPE"))
         else:
             ds = _dataset_cite(ev, cur, "article-4-direction-area")
             out["article_4"] = {"status": "none_found", "checked": ds}
@@ -264,7 +276,10 @@ def _profile_and_constraints(uprn: int) -> tuple[dict, dict, Evidence]:
     p, k = get_home_profile(uprn), get_planning_constraints(uprn)
     ev = Evidence()
     ev.citations.update(p["citations"])
-    ev.citations.update(k["citations"])
+    excluded = {r["id"] for r in k["result"].get("article_4", {}).get("records", [])
+                if not r["relevant_to_retrofit"]}
+    ev.citations.update({cid: m for cid, m in k["citations"].items()
+                         if cid not in excluded and cid != "RULE:ART4-SCOPE"})
     return p, k, ev
 
 
@@ -275,6 +290,8 @@ def _ids(k: dict, key: str) -> list[str]:
 def _a4_removes(k: dict, code: str) -> list[str]:
     ids = []
     for r in k["result"].get("article_4", {}).get("records", []):
+        if not r["relevant_to_retrofit"]:
+            continue
         for right in r["rights_removed"]:
             if right["code"] == code:
                 ids += [r["id"], right["id"]]
@@ -420,9 +437,26 @@ def assess_wall_insulation(uprn: int) -> dict:
             result["options"] = ["internal_wall_insulation", "external_wall_insulation (planning permission)"]
     else:
         result["suitability"] = "unknown"
-    if lb := _ids(k, "listed_building"):
-        result["suitability"] = "constrained" if result["suitability"] != "already_insulated" else "already_insulated"
-        ev.fact("Listed building: internal or external insulation needs listed building consent", *lb, ev.rule("LBC"))
+    if (lb := _ids(k, "listed_building")) and result["suitability"] != "already_insulated":
+        result["suitability"] = "constrained"
+        result["listed_building_consent"] = "required_where_works_affect_character"
+        names = ", ".join(f"[{i}]" for i in lb)
+        if kind == "solid_uninsulated":
+            ewi = ("planning permission + listed building consent"
+                   if result.get("external_wall_insulation") else "listed building consent")
+            result["internal_wall_insulation"] = "needs_listed_building_consent"
+            result["external_wall_insulation"] = ("needs_planning_permission_and_listed_building_consent"
+                                                  if result.get("external_wall_insulation") else
+                                                  "needs_listed_building_consent")
+            result["options"] = ["internal_wall_insulation (listed building consent)",
+                                 f"external_wall_insulation ({ewi})"]
+            ev.fact(f"Listed building {names}: internal wall insulation also needs listed building consent "
+                    "where it affects the building's character (e.g. plaster, joinery, cornices), as does "
+                    "external insulation", *lb, ev.rule("LBC"))
+        else:
+            result["options"] = [f"{o} (listed building consent)" for o in result.get("options", [])]
+            ev.fact(f"Listed building {names}: wall insulation needs listed building consent where it "
+                    "affects the building's character", *lb, ev.rule("LBC"))
     return ev.out(result)
 
 

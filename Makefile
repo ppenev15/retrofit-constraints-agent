@@ -1,6 +1,6 @@
 # Container: retrofit-db on 127.0.0.1:5433 (never planning-db / 5432).
 PY := uv run python
-.PHONY: up down download extract fetch load data test tools demo eval bench aggregates
+.PHONY: up down download extract fetch load data test tools demo eval bench aggregates listed-report
 
 up:          ## start PostGIS (needs docker group or sudo)
 	docker compose up -d --wait
@@ -31,6 +31,9 @@ test:        ## unit + tool tests (tool tests need the DB); never calls an LLM
 
 tools:       ## run every tool directly for the example homes (no LLM)
 	RETROFIT_ALLOW_LLM=0 $(PY) scripts/tools_demo.py
+
+listed-report: ## listed-building matcher audit (UPRNs only) -> data/reports/
+	$(PY) scripts/listed_match_report.py
 
 aggregates:  ## publishable street-level EPC aggregates (small cells suppressed)
 	$(PY) scripts/epc_aggregates.py

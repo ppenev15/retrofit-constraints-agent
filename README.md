@@ -41,12 +41,31 @@ make tools                        # every tool on 3 example homes (no LLM)
 make demo | make eval | make bench
 ```
 
+## Public material: UPRNs or aggregates only
+
+EPC addresses (and postcodes) are restricted address data and personal data. Committed files,
+examples, screenshots and write-ups must never pair an address with EPC data or a verdict:
+
+- `make tools` / `make demo` print `<UPRN n>` in place of addresses (`--show-addresses` is for local use only).
+- `tests/test_no_epc_addresses.py` fails if any tracked or staged file contains a house number + street
+  taken from the local EPC data.
+- EPC-derived figures are published only as street-level aggregates (`reports/epc_aggregates.csv`).
+
+## Verdict rules worth knowing
+
+- **Listed buildings**: wall insulation, *including internal*, is flagged as needing listed building
+  consent where it affects the building's character, citing the NHLE entry.
+- **Article 4 scope**: every Article 4 direction appears in the constraint lookup, but only those that
+  remove Part 1 (house/roof alterations) or Part 14 (renewables) rights feed retrofit verdicts. Oxford's
+  city-wide HMO direction (Part 3 Class L, change of use) is reported and excluded (`RULE:ART4-SCOPE`).
+
 ## Known limitations
 
 - **Listed buildings**: most NHLE polygons are ~3 m² markers, and one entry often covers a terrace
   (e.g. "4-15, WALTON STREET"). Homes are matched either by point-in-polygon (for real outlines) or by
   house-number range on the same street within 80 m of the NHLE point. The method is shown with every
   match. Entries whose names aren't addresses (churches, schools) only show as "nearby".
+  `make listed-report` lists every match and every unmatched entry with its parsed range, for auditing.
 - **Roof area**: OS Open Map Local merges terraces into one footprint, so roof share = footprint ÷ OS UPRNs
   in it (capped at half the EPC floor area for houses). Roof orientation is unknown, so PVGIS is run for
   south and east planes.
