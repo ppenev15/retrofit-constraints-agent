@@ -1,0 +1,45 @@
+# Container: retrofit-db on 127.0.0.1:5433 (never planning-db / 5432).
+PY := uv run python
+.PHONY: up down download extract fetch load data test tools demo eval bench aggregates
+
+up:          ## start PostGIS (needs docker group or sudo)
+	docker compose up -d --wait
+
+down:
+	docker compose down
+
+download:    ## OS OpenData (no key): Open Map Local SP tile + Open UPRN
+	mkdir -p data/raw/os_openmap_local/x data/raw/os_open_uprn
+	curl -sSL -o data/raw/os_openmap_local/SP_shp.zip "https://api.os.uk/downloads/v1/products/OpenMapLocal/downloads?area=SP&format=ESRI%C2%AE+Shapefile&redirect"
+	curl -sSL -o data/raw/os_open_uprn/osopenuprn_csv.zip "https://api.os.uk/downloads/v1/products/OpenUPRN/downloads?area=GB&format=CSV&redirect"
+	unzip -q -o -j data/raw/os_openmap_local/SP_shp.zip '*/data/SP_Building.*' '*/data/SP_Road.*' -d data/raw/os_openmap_local/x
+
+extract:     ## clip OS data to the study bbox
+	$(PY) scripts/extract_os.py
+
+fetch:       ## constraint layers + EPC certificates (EPC needs EPC_BEARER_TOKEN in .env)
+	$(PY) scripts/fetch_constraints.py
+	$(PY) scripts/fetch_epc.py
+
+load:        ## (re)build schema src and load everything into PostGIS
+	$(PY) scripts/load.py
+
+data: download extract fetch load
+
+test:        ## unit + tool tests (tool tests need the DB); never calls an LLM
+	RETROFIT_ALLOW_LLM=0 uv run pytest -q
+
+tools:       ## run every tool directly for the example homes (no LLM)
+	RETROFIT_ALLOW_LLM=0 $(PY) scripts/tools_demo.py
+
+aggregates:  ## publishable street-level EPC aggregates (small cells suppressed)
+	$(PY) scripts/epc_aggregates.py
+
+demo:        ## agent answer for example questions (falls back to tools-only without a key)
+	$(PY) scripts/demo.py
+
+eval:        ## run eval/questions.jsonl through the agent; grounding + label checks
+	$(PY) scripts/eval.py
+
+bench:       ## latency / tokens / cost per question and for a parallel area run
+	$(PY) scripts/bench.py

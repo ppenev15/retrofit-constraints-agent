@@ -1,0 +1,54 @@
+"""Check an answer against the evidence returned by tools.
+
+Rules (all deterministic, no LLM):
+ 1. Every [ID] cited in the answer must have been returned by a tool in this run.
+ 2. Every sentence that mentions a constraint must cite a record of the matching kind:
+      conservation area -> CA: (or DS:conservation-area@ for "none found")
+      article 4         -> A4: (or DS:article-4-direction-area@)
+      listed            -> NHLE: (or DS:listed-building@)
+      flood zone        -> FZ: (or DS:flood-zone@)
+ 3. Optional: a sentence asserting a constraint applies may not cite only the DS: "none found" record.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+CITE_RE = re.compile(r"\[([A-Z0-9]+:[^\]\s,;]+)\]")
+# Simple sentence split, tolerant of ids containing dots.
+SENT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z(*\-])|\n+")
+
+CONSTRAINTS = {
+    "conservation_area": (re.compile(r"conservation area", re.I), ("CA:", "DS:conservation-area@")),
+    "article_4": (re.compile(r"article\s*4", re.I), ("A4:", "DS:article-4-direction-area@")),
+    "listed_building": (re.compile(r"\blisted\b|listed building consent", re.I), ("NHLE:", "DS:listed-building@")),
+    "flood_zone": (re.compile(r"flood\s*zone|flood risk", re.I), ("FZ:", "DS:flood-zone@")),
+}
+
+
+@dataclass
+class Issue:
+    kind: str          # unknown_citation | uncited_constraint
+    sentence: str
+    detail: str
+
+
+def check(answer: str, known_ids: set[str]) -> list[Issue]:
+    issues: list[Issue] = []
+    for cid in CITE_RE.findall(answer):
+        if cid not in known_ids:
+            issues.append(Issue("unknown_citation", cid, "cited id was not returned by any tool"))
+    for sent in filter(None, (s.strip() for s in SENT_RE.split(answer))):
+        cites = CITE_RE.findall(sent)
+        for name, (pat, prefixes) in CONSTRAINTS.items():
+            if pat.search(sent) and not any(c.startswith(prefixes) for c in cites):
+                issues.append(Issue("uncited_constraint", sent,
+                                    f"mentions {name} without a {' / '.join(prefixes)} citation"))
+    return issues
+
+
+def known_ids_from(tool_outputs: list[dict]) -> set[str]:
+    ids: set[str] = set()
+    for o in tool_outputs:
+        ids.update(o.get("citations", {}).keys())
+    return ids

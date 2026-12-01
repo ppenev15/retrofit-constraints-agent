@@ -1,0 +1,23 @@
+# PostGIS for this project only. Deliberately NOT the planning-db container
+# and NOT port 5432 (both belong to another project on this machine).
+name: retrofit-constraints-agent
+
+services:
+  db:
+    image: postgis/postgis:16-3.4
+    container_name: retrofit-db
+    environment:
+      POSTGRES_DB: retrofit
+      POSTGRES_USER: retrofit
+      POSTGRES_PASSWORD: retrofit   # local-only, bound to 127.0.0.1
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - retrofit_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U retrofit -d retrofit"]
+      interval: 5s
+      retries: 20
+
+volumes:
+  retrofit_pgdata:

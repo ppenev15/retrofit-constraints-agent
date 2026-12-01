@@ -1,0 +1,20 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# data: raw downloads, EPC rows, caches - never committed
+data/
+*.gpkg
+*.zip
+
+# python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+
+# runtime artefacts
+.cache/
+logs/

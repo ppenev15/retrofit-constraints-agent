@@ -1,0 +1,80 @@
+# Data sources, licences and attribution
+
+Study area: Jericho and Osney Town, Oxford (EPSG:27700 bbox 449800,205600 – 451100,207400).
+All data retrieved 2026-12-01. Raw downloads and extracts live in `data/`, which is gitignored; this
+repository contains code, the eval questions (UPRNs plus open-data record ids) and street-level EPC
+aggregates only.
+
+"Verified" below means the licence text was read from the publisher's own page, file or service
+metadata during this build. "Not verified" means the publisher page could not be read by automated
+fetch. Confirm those by hand before publishing.
+
+| Source | Used for | Licence | Status |
+|---|---|---|---|
+| OS Open Map Local (Building, Road), tile SP | building footprints (roof-share estimate) | OGL v3.0 (OS OpenData) | Verified (licence.txt in download) |
+| OS Open UPRN (Oct 2026 release) | home locations | OGL v3.0 (OS OpenData) | Verified (licence.txt in download) |
+| planning.data.gov.uk `conservation-area` | conservation area status | OGL v3.0 | Verified (dataset page) |
+| planning.data.gov.uk `article-4-direction-area` + `permitted-development-right` | Article 4 areas and rights removed | OGL v3.0 | Verified (dataset page) |
+| Historic England NHLE (listed building points/polygons, ArcGIS service) | listed building status | OGL (service metadata) | Verified (service copyrightText); terms page returned HTTP 403 |
+| Environment Agency Flood Map for Planning (Rivers and Sea), Flood Zones 2 and 3 | flood zone | Free reuse per WFS access constraints; dataset licence page not readable | **Not verified** (expected OGL v3.0) |
+| PVGIS v5.3 PVcalc (EU JRC), called at runtime | PV yield estimates | Commission reuse policy | **Not verified** |
+| MHCLG EPC register API (domestic) | home energy facts | OGL v3.0 **except address fields** | Verified (licensing-restrictions page) |
+
+## Attribution statements
+
+**Ordnance Survey** (from `licence.txt` in both OS downloads):
+> Contains Ordnance Survey data © Crown copyright and database right 2026.
+> Your use of OS OpenData is subject to the terms at http://os.uk/opendata/licence.
+
+**planning.data.gov.uk** (conservation areas; attribution shown on
+https://www.planning.data.gov.uk/dataset/conservation-area):
+> © Historic England 2026. Contains Ordnance Survey data © Crown copyright and database right 2026.
+> The Historic England GIS Data contained in this material was obtained on 2026-12-01. The most publicly
+> available up to date Historic England GIS Data can be obtained from HistoricEngland.org.uk.
+
+Article 4 direction areas (https://www.planning.data.gov.uk/dataset/article-4-direction-area):
+> © Crown copyright and database right 2026. Licensed under the Open Government Licence v3.0.
+
+Underlying designations: Oxford City Council (organisation-entity 251).
+
+**Historic England NHLE** (ArcGIS service `National_Heritage_List_for_England_NHLE_v02_VIEW`, copyrightText):
+> © Crown Copyright 2026. Contains Ordnance Survey data © Crown copyright and database right 2026. Released under OGL.
+
+The planning.data Historic England attribution above also applies.
+
+**Environment Agency**:
+> © Environment Agency copyright and/or database right 2026. Contains Ordnance Survey data © Crown copyright and database right 2026.
+
+This is the standard EA wording, but it was *not verified* from the dataset page
+(https://environment.data.gov.uk/dataset/04532375-a198-476e-985e-0579a0a11b47 did not render for automated
+fetch). The WFS GetCapabilities AccessConstraints says: "These datasets have been made freely available by
+Defra and its agencies for your use."
+
+**PVGIS**: results are cited per request (`PVGIS:<hash>` holds the full request URL). Reuse and citation
+terms were *not verified* (the JRC pages did not render for automated fetch). Check
+https://joint-research-centre.ec.europa.eu/photovoltaic-geographical-information-system-pvgis_en.
+
+## EPC data: reuse terms found
+
+Source: https://get-energy-performance-data.communities.gov.uk/guidance/licensing-restrictions and
+`/guidance/data-protection-requirements` (read 2026-12-01).
+
+- "All data fields other than the address and postcode data (address, address 1, address 2, address 3,
+  postcode) available via this website are licensed under the Open Government Licence v3.0, which includes
+  Ordnance Survey UPRNs."
+- Address data: "MHCLG has published the address data with the consent of Ordnance Survey and Royal Mail
+  Group Limited; Ordnance Survey and Royal Mail Group Limited reserve all their respective copyright,
+  database rights, trademarks and other intellectual property rights." Use is limited to listed
+  energy-performance purposes. Other uses need a licence from OS/Royal Mail, and the full copyright notice
+  must accompany any address data that is shared.
+- Data protection: "Please note that this data contains personal data." Address-level EPC data is personal
+  data under UK GDPR.
+
+How this repo complies:
+- EPC certificates, search results and addresses stay in `data/epc/` and the local PostGIS only, and are
+  never committed.
+- The committed EPC-derived output is `reports/epc_aggregates.csv`: street-level counts, with cells under 5
+  suppressed and no addresses, UPRNs or certificate numbers.
+- Eval questions refer to homes by UPRN (OGL). Addresses are filled in at run time from the local DB.
+  Per-home suitability expectations, which are derived from EPC rows, are kept in `data/eval/`.
+- Agent answers that contain addresses are written only to `data/eval/` and the terminal.

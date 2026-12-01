@@ -1,0 +1,26 @@
+[project]
+name = "retrofit-constraints-agent"
+version = "0.1.0"
+description = "LLM tool-use agent: retrofit suitability and planning constraints for Oxford homes, every claim cited to a source record."
+requires-python = ">=3.12"
+dependencies = [
+  "httpx>=0.27",
+  "psycopg[binary]>=3.2",
+  "shapely>=2.0",
+  "pyproj>=3.6",
+  "pyogrio>=0.9",
+  "python-dotenv>=1.0",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/retrofit_agent"]
