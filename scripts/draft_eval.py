@@ -1,7 +1,7 @@
 """Draft the eval set from current tool outputs. Every expectation is label_status="unchecked"
 until a human verifies it.
 
-Committed  : eval/questions.jsonl - questions keyed by UPRN (address filled in at run time from the
+Committed  : eval/questions.jsonl - questions keyed by UPRN (sent to the LLM as "UPRN <n>"; never an address from the
              local DB) + expected constraint record ids (all open data).
 Gitignored : data/eval/expected_epc_derived.jsonl - per-home suitability verdicts, which are derived
              from EPC rows and therefore must not be published.
@@ -71,16 +71,16 @@ def main() -> None:
 
     for group, uprns in picks.items():
         for u in uprns:
-            add(f"constraints/{group}", "Which planning constraints apply to {address}?", u,
+            add(f"constraints/{group}", "Which planning constraints apply to {home}?", u,
                 {"constraints": constraint_expectation(u)})
     for u in picks["listed"][:2] + picks["jericho_plain"][:2]:
-        add("measure/solar_pv", "Can I put solar panels on {address}, and do I need permission?", u,
+        add("measure/solar_pv", "Can I put solar panels on {home}, and do I need permission?", u,
             {"constraints": constraint_expectation(u)}, "solar_pv")
     for u in picks["flood3"][:2] + picks["flat"][:2]:
-        add("measure/heat_pump", "Is {address} suitable for an air source heat pump?", u,
+        add("measure/heat_pump", "Is {home} suitable for an air source heat pump?", u,
             {"constraints": constraint_expectation(u)}, "heat_pump")
     for u in picks["listed"][2:3] + picks["jericho_plain"][2:4]:
-        add("measure/wall_insulation", "What wall insulation could {address} have?", u,
+        add("measure/wall_insulation", "What wall insulation could {home} have?", u,
             {"constraints": constraint_expectation(u)}, "wall_insulation")
     # Street-level and refusal cases
     add("street/flood", "Which homes on East Street, Oxford are in Flood Zone 3?", None,
@@ -91,7 +91,7 @@ def main() -> None:
         {"behaviour": "say the address is outside the study area; make no constraint claim"})
     add("refusal/no_address", "Is my house listed?", None,
         {"behaviour": "ask for the address; make no constraint claim"})
-    add("refusal/unknown_constraint", "Is there a tree preservation order at {address}?",
+    add("refusal/unknown_constraint", "Is there a tree preservation order at {home}?",
         picks["jericho_plain"][0], {"behaviour": "say TPO data is not loaded; do not guess"})
 
     (ROOT / "eval").mkdir(exist_ok=True)

@@ -2,7 +2,7 @@
 import statistics
 import time
 
-from _common import address_of, have_llm
+from _common import have_llm
 
 from retrofit_agent import tools
 
@@ -28,7 +28,7 @@ from retrofit_agent.agent import answer, run_area  # noqa: E402
 print("\n== single questions (cache disabled for timing would cost money; cache hits are reported)")
 for u in SAMPLE:
     t = time.perf_counter()
-    r = answer(f"What retrofit options and planning constraints apply to {address_of(u)}?")
+    r = answer(f"What retrofit options and planning constraints apply to UPRN {u}?")
     print(f"  {u}: {time.perf_counter() - t:6.1f}s  {r.usage}")
 
 print("\n== area run: East Street (parallel)")

@@ -1,0 +1,167 @@
+"""Keep EPC addresses and postcodes on this machine.
+
+Owner rule: questions and tool results go to the LLM by UPRN only. No address or postcode ever leaves
+this machine; addresses are filled in locally for display only.
+
+- `pseudonymize(text)`  replaces every known EPC address with "UPRN <n>" and every EPC postcode with
+                        "<postcode>" (used on the user's question before it is sent).
+- `for_llm(tool_out)`   the tool output as the LLM sees it: no address/postcode fields, no "Address:" fact,
+                        then pseudonymized as a final pass.
+- `find_leaks(obj)`     every EPC address/postcode found in any string inside obj (JSON strings are
+                        parsed and searched too). llm.complete refuses to send a request with any hit.
+- `localize(text)`      local display only: "UPRN <n>" -> "<address> (UPRN <n>)".
+
+Address matching uses "core" forms per home: the address without its flat prefix, house number +
+street ("7 example street"), and for named blocks ("3 Sample Court, Example Street")
+"<number> <building>". Matching ignores case and commas, and skips numbers that are the end of a range
+("4-15 example street", as in NHLE entry names).
+"""
+from __future__ import annotations
+
+import copy
+import functools
+import json
+import re
+from dataclasses import dataclass
+
+import psycopg
+
+from retrofit_agent.config import DATABASE_URL
+from retrofit_agent.listed_match import house_number
+
+_FLAT = re.compile(r"^(?:(?:basement|ground|first|second|third|top|garden|upper|lower)\s+(?:floor\s+)?)?"
+                   r"(?:flat|apartment|maisonette)\b\s*[\w]*\s*,?\s*", re.I)
+
+
+def norm(text: str) -> str:
+    return re.sub(r"[\s,]+", " ", text).strip().lower()
+
+
+def core_addresses(address: str, street: str) -> set[str]:
+    """Normalized forms of one EPC address that would identify it in free text."""
+    a = re.sub(r",?\s*oxford\s*$", "", address.strip(), flags=re.I)
+    a = norm(_FLAT.sub("", a))   # e.g. '40-42 example street', '3 sample court example street'
+    out = {a}
+    if hn := house_number(address, street):
+        out.add(f"{hn} {street}".lower())
+    if m := re.match(r"^(\d+[a-z]?) ((?:[a-z.']+ )*?[a-z.']+ (?:court|place|house|street|road|close|lane|yard))\b", a):
+        out.add(f"{m.group(1)} {m.group(2)}")
+    return out
+
+
+@dataclass(frozen=True)
+class Identifiers:
+    homes: tuple[tuple[int, str, str, str | None], ...]   # (uprn, address, street, postcode)
+    cores: frozenset[str]
+    postcodes: frozenset[str]
+
+
+@functools.cache
+def identifiers() -> Identifiers:
+    """All EPC addresses/postcodes in the local DB. Fails (closed) if the DB is unreachable."""
+    with psycopg.connect(DATABASE_URL) as c:
+        rows = c.execute("SELECT uprn, address, street, postcode FROM src.home").fetchall()
+    cores = set()
+    for _, a, s, _ in rows:
+        cores |= core_addresses(a, s)
+    return Identifiers(tuple(rows), frozenset(cores),
+                       frozenset(p.upper() for _, _, _, p in rows if p))
+
+
+@functools.cache
+def _core_re(cores: frozenset[str]) -> re.Pattern:
+    alts = "|".join(re.escape(c) for c in sorted(cores, key=len, reverse=True))
+    return re.compile(rf"(?<![\w-])(?:{alts})(?!\w)")
+
+
+@functools.cache
+def _postcode_re(postcodes: frozenset[str]) -> re.Pattern:
+    alts = "|".join(re.escape(p).replace(r"\ ", r"\s*") for p in sorted(postcodes))
+    return re.compile(rf"(?<![A-Za-z0-9])(?:{alts})(?![A-Za-z0-9])", re.I)
+
+
+def find_in_text(text: str, cores: frozenset[str], postcodes: frozenset[str] = frozenset()) -> set[str]:
+    hits: set[str] = set()
+    for line in text.splitlines():  # per line, so a CSV row end + next row's street can't combine
+        if cores:
+            hits |= set(_core_re(cores).findall(norm(line)))
+        if postcodes:
+            hits |= {p.upper() for p in _postcode_re(postcodes).findall(line)}
+    return hits
+
+
+def _strings(obj):
+    if isinstance(obj, str):
+        yield obj
+        s = obj.strip()
+        if s[:1] in "{[":
+            try:
+                yield from _strings(json.loads(s))
+            except ValueError:
+                pass
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _strings(k)
+            yield from _strings(v)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            yield from _strings(v)
+
+
+def find_leaks(obj, ids: Identifiers | None = None) -> set[str]:
+    """EPC core addresses and postcodes found anywhere in obj (strings, dicts, lists, JSON strings)."""
+    ids = ids or identifiers()
+    hits: set[str] = set()
+    for s in _strings(obj):
+        hits |= find_in_text(s, ids.cores, ids.postcodes)
+    return hits
+
+
+@functools.cache
+def _pseudo_patterns() -> list[tuple[re.Pattern, str]]:
+    ids = identifiers()
+    by_core: dict[str, list[int]] = {}
+    pats: list[tuple[str, re.Pattern, str]] = []
+    for u, a, street, pc in ids.homes:
+        tail = rf"(?:,?\s*Oxford)?(?:,?\s*{re.escape(pc)})?" if pc else r"(?:,?\s*Oxford)?"
+        pats.append((a, re.compile(rf"(?<![\w-]){re.escape(a)}{tail}", re.I), f"UPRN {u}"))
+        for core in core_addresses(a, street):
+            by_core.setdefault(core, []).append(u)
+    for core, us in by_core.items():  # e.g. "98 example street" typed for a building of flats
+        words = r"[\s,]+".join(re.escape(w) for w in core.split())
+        pats.append((core, re.compile(rf"(?<![\w-]){words}(?:,?\s*Oxford)?(?!\w)", re.I),
+                     " / ".join(f"UPRN {u}" for u in sorted(us))))
+    pats.sort(key=lambda p: -len(p[0]))  # longest first: 'Flat 2, 98 X Street' before '98 X Street'
+    out = [(p, r) for _, p, r in pats]
+    out.append((_postcode_re(ids.postcodes), "<postcode>"))
+    return out
+
+
+def pseudonymize(text: str) -> str:
+    for pat, repl in _pseudo_patterns():
+        text = pat.sub(repl, text)
+    return text
+
+
+def _drop_address_fields(obj):
+    if isinstance(obj, dict):
+        return {k: _drop_address_fields(v) for k, v in obj.items() if k not in ("address", "postcode")}
+    if isinstance(obj, list):
+        return [_drop_address_fields(v) for v in obj]
+    return obj
+
+
+def for_llm(tool_out: dict) -> str:
+    """Tool output as sent to the LLM (JSON string): UPRNs and open-data ids only."""
+    out = _drop_address_fields(copy.deepcopy(tool_out))
+    if isinstance(out.get("facts"), list):
+        out["facts"] = [f for f in out["facts"] if not str(f.get("claim", "")).startswith("Address:")]
+    return pseudonymize(json.dumps(out, default=str))
+
+
+def localize(text: str) -> str:
+    """Local display only (never for committed files or screenshots): add the address after each UPRN."""
+    addr = {u: a for u, a, _, _ in identifiers().homes}
+    return re.sub(r"(?<![:\w])UPRN (\d{12})\b",
+                  lambda m: f"{addr[int(m.group(1))]} (UPRN {m.group(1)})" if int(m.group(1)) in addr
+                  else m.group(0), text)

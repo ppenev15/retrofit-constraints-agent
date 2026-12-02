@@ -1,13 +1,15 @@
-"""make demo: agent answers for example questions. Without OPENROUTER_API_KEY: tools-only output."""
+"""make demo: agent answers for example questions. Without OPENROUTER_API_KEY: tools-only output.
+
+Questions go to the LLM by UPRN only; --show-addresses fills addresses in locally for display."""
 import subprocess
 import sys
 
-from _common import SHOW_ADDRESSES, address_of, have_llm, redact
+from _common import SHOW_ADDRESSES, display, have_llm
 
 EXAMPLES = [
-    (100120810558, "Can I put solar panels on {address}, and do I need planning permission?"),
-    (100120816370, "Is {address} suitable for a heat pump, and is it at flood risk?"),
-    (100120841598, "What wall insulation could {address} have? Is it listed?"),
+    (100120810558, "Can I put solar panels on {home}, and do I need planning permission?"),
+    (100120816370, "Is {home} suitable for a heat pump, and is it at flood risk?"),
+    (100120841598, "What wall insulation could {home} have? Is it listed?"),
 ]
 
 if not have_llm():
@@ -18,8 +20,8 @@ if not have_llm():
 from retrofit_agent.agent import answer  # noqa: E402
 
 for uprn, q in EXAMPLES:
-    run = answer(q.format(address=address_of(uprn)))
-    print("=" * 100, redact(f"\nQ: {run.question}\n\n{run.answer}\n"))
+    run = answer(q.format(home=f"UPRN {uprn}"))
+    print("=" * 100, display(f"\nQ: {run.question_sent}\n\n{run.answer}\n"))
     print("tools:", [c["name"] for c in run.tool_calls])
     print("grounding issues:", run.grounding_issues or "none")
     print("usage:", run.usage)

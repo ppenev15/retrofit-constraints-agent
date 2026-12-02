@@ -476,11 +476,10 @@ _UPRN = {"type": "object", "properties": {"uprn": {"type": "integer", "descripti
 TOOL_SCHEMAS = [
     {"type": "function", "function": {
         "name": "search_homes",
-        "description": "Find homes in the study area (Jericho and Osney Town, Oxford) by street and/or address fragment. Returns UPRNs.",
+        "description": "List homes in the study area (Jericho and Osney Town, Oxford) on a street. Returns UPRNs only (no addresses).",
         "parameters": {"type": "object", "properties": {
             "street": {"type": "string", "description": "Street name, e.g. 'Cardigan Street'"},
-            "query": {"type": "string", "description": "Address fragment, e.g. '26 Cardigan'"},
-            "limit": {"type": "integer", "default": 50}}}}},
+            "limit": {"type": "integer", "default": 50}}, "required": ["street"]}}},
     {"type": "function", "function": {
         "name": "get_home_profile", "description": "EPC and building facts for one home.",
         "parameters": _UPRN}},

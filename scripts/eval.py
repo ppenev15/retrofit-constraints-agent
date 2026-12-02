@@ -5,13 +5,13 @@ Scores (per question):
   constraint_recall - share of expected constraint record ids cited in the answer
   suitability     - agent's tool verdict matches data/eval/expected_epc_derived.jsonl
 Only expectations with label_status == "checked" count toward accuracy; "unchecked" ones are reported
-separately. Results -> data/eval/results-<timestamp>.jsonl (gitignored: answers contain addresses).
+separately. Results -> data/eval/results-<timestamp>.jsonl (gitignored: per-home answers built on EPC data).
 """
 import json
 import sys
 import time
 
-from _common import address_of, have_llm
+from _common import have_llm
 
 from retrofit_agent.config import DATA, ROOT
 
@@ -27,7 +27,7 @@ private = {p["id"]: p for p in map(json.loads, open(private_path))} if private_p
 
 
 def run_one(q):
-    text = q["question"].format(address=address_of(q["uprn"])) if q["uprn"] else q["question"]
+    text = q["question"].format(home=f"UPRN {q['uprn']}") if q["uprn"] else q["question"]
     r = answer(text)
     cited = set(grounding.CITE_RE.findall(r.answer))
     row = {"id": q["id"], "type": q["type"], "label_status": q["label_status"], "answer": r.answer,

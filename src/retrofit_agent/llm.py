@@ -3,6 +3,9 @@
 Features: model routing (small model for extraction, large for the final answer), on-disk
 result cache, parallel requests, token + cost logging to logs/llm_usage.jsonl.
 
+Privacy guard: every request is scanned with privacy.find_leaks before it is sent; a request that
+contains an EPC address or postcode raises PrivacyViolation and nothing is sent.
+
 Hard safety switch: no network call is made unless OPENROUTER_API_KEY is set AND
 RETROFIT_ALLOW_LLM is not "0". With no key every call raises LLMUnavailable.
 """
@@ -31,6 +34,17 @@ USAGE_LOG = ROOT / "logs" / "llm_usage.jsonl"
 
 class LLMUnavailable(RuntimeError):
     pass
+
+
+class PrivacyViolation(RuntimeError):
+    """An outgoing request contained an EPC address or postcode. Nothing was sent."""
+
+
+def check_outgoing(messages: list[dict], tools: list[dict] | None) -> None:
+    from retrofit_agent import privacy
+    hits = privacy.find_leaks([messages, tools])
+    if hits:  # count only: the message itself may end up in logs or screenshots
+        raise PrivacyViolation(f"{len(hits)} EPC address/postcode match(es) in outgoing LLM request; not sent")
 
 
 @dataclass
@@ -107,7 +121,9 @@ def complete(role: str, messages: list[dict], tools: list[dict] | None = None,
     if use_cache and path.exists():
         raw, cached = json.loads(path.read_text()), True
     else:
-        raw, cached = provider().chat(model, messages, tools, temperature, max_tokens), False
+        p = provider()                      # raises LLMUnavailable first when there is no key
+        check_outgoing(messages, tools)     # raises PrivacyViolation; nothing is sent
+        raw, cached = p.chat(model, messages, tools, temperature, max_tokens), False
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(raw))
     usage = raw.get("usage") or {}

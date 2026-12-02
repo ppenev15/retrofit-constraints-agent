@@ -9,7 +9,7 @@ import re
 
 import psycopg
 
-from retrofit_agent.listed_match import house_number, matches, parse_entry_numbers
+from retrofit_agent.listed_match import house_number, matches, parse_entry_addresses
 from retrofit_agent.config import DATABASE_URL, EPC_DIR, EXTRACT, ROOT, STUDY_STREETS
 
 OGL = "Open Government Licence v3.0"
@@ -130,24 +130,21 @@ def load(cur: psycopg.Cursor) -> dict[str, int]:
     # --- listed building -> home matches
     cur.execute("""
         INSERT INTO src.listed_home_match
-        SELECT DISTINCT h.uprn, l.list_entry, 'point_in_polygon', 'UPRN within 1 m of NHLE polygon'
+        SELECT DISTINCT h.uprn, l.list_entry, 'point_in_polygon', 'UPRN within 1 m of NHLE polygon', NULL
         FROM src.home h JOIN src.listed_building l
           ON ST_Area(l.geom) > 10 AND ST_DWithin(l.geom, h.geom, 1)""")
     cur.execute("SELECT list_entry, name, geom_point FROM src.listed_building")
     for entry, name, _ in cur.fetchall():
-        parsed = parse_entry_numbers(name)
-        if not parsed:
-            continue
-        nums, street = parsed
-        cur.execute("""SELECT h.uprn, h.address FROM src.home h, src.listed_building l
-                       WHERE l.list_entry = %s AND h.street = %s AND ST_DWithin(h.geom, l.geom_point, 80)""",
-                    (entry, street))
-        for uprn, address in cur.fetchall():
-            hn = house_number(address, street)
-            if hn and matches(nums, hn):
-                cur.execute("INSERT INTO src.listed_home_match VALUES (%s,%s,'address_range',%s) "
-                            "ON CONFLICT DO NOTHING",
-                            (uprn, entry, f"house number {hn} in NHLE entry '{name}'; home within 80 m of NHLE point"))
+        for nums, street in parse_entry_addresses(name):
+            cur.execute("""SELECT h.uprn, h.address FROM src.home h, src.listed_building l
+                           WHERE l.list_entry = %s AND h.street = %s AND ST_DWithin(h.geom, l.geom_point, 80)""",
+                        (entry, street))
+            for uprn, address in cur.fetchall():
+                hn = house_number(address, street)
+                if hn and matches(nums, hn):
+                    cur.execute("INSERT INTO src.listed_home_match VALUES (%s,%s,'address_range',%s,%s) "
+                                "ON CONFLICT DO NOTHING",
+                                (uprn, entry, f"house number within NHLE entry '{name}'; home within 80 m of NHLE point", hn))
     cur.execute("SELECT count(*) FROM src.listed_home_match")
     n["listed_home_match"] = cur.fetchone()[0]
 

@@ -7,12 +7,10 @@ UPRNs only - no EPC addresses. Writes data/reports/listed_match_report.md (gitig
 """
 from __future__ import annotations
 
-import re
-
 import psycopg
 
 from retrofit_agent.config import DATA, DATABASE_URL, STUDY_STREETS
-from retrofit_agent.listed_match import parse_entry_numbers
+from retrofit_agent.listed_match import parse_entry_addresses
 
 
 def fmt_range(nums: set[str]) -> str:
@@ -25,21 +23,23 @@ def fmt_range(nums: set[str]) -> str:
     return ", ".join(parts + other)
 
 
+def fmt_groups(groups) -> tuple[str, str]:
+    return ("; ".join(fmt_range(n) for n, _ in groups) or "-", "; ".join(s for _, s in groups) or "-")
+
+
 def main() -> None:
     lines: list[str] = []
     with psycopg.connect(DATABASE_URL) as c:
         matches = c.execute("""
-            SELECT m.list_entry, l.name, l.grade, m.method, m.uprn, m.detail
+            SELECT m.list_entry, l.name, l.grade, m.method, m.uprn, m.house_no
             FROM src.listed_home_match m JOIN src.listed_building l USING (list_entry)
             ORDER BY m.list_entry, m.uprn""").fetchall()
         lines.append(f"## Matched homes ({len(matches)})\n")
         lines.append("| NHLE | entry name | grade | method | parsed range | UPRN | house no. |")
         lines.append("|---|---|---|---|---|---|---|")
-        for entry, name, grade, method, uprn, detail in matches:
-            parsed = parse_entry_numbers(name)
-            hn = re.search(r"house number (\S+)", detail or "")
-            lines.append(f"| {entry} | {name} | {grade} | {method} | "
-                         f"{fmt_range(parsed[0]) if parsed else '-'} | {uprn} | {hn.group(1) if hn else '-'} |")
+        for entry, name, grade, method, uprn, house_no in matches:
+            rng, _ = fmt_groups(parse_entry_addresses(name))
+            lines.append(f"| {entry} | {name} | {grade} | {method} | {rng} | {uprn} | {house_no or '-'} |")
 
         rows = c.execute("""
             SELECT l.list_entry, l.name, l.grade,
@@ -51,20 +51,19 @@ def main() -> None:
         lines.append("| NHLE | entry name | grade | parsed range | parsed street | why no match | nearest study home (m) |")
         lines.append("|---|---|---|---|---|---|---|")
         for entry, name, grade, nearest in rows:
-            parsed = parse_entry_numbers(name)
-            if not parsed:
-                rng, street, why = "-", "-", "name is not an address"
+            groups = parse_entry_addresses(name)
+            rng, street = fmt_groups(groups)
+            study = [s for _, s in groups if s in STUDY_STREETS]
+            if not groups:
+                why = "name is not an address"
+            elif not study:
+                why = "street not in study streets"
             else:
-                nums, street = parsed
-                rng = fmt_range(nums)
-                if street not in STUDY_STREETS:
-                    why = "street not in study streets"
-                else:
-                    n_on_street = c.execute(
-                        "SELECT count(*) FROM src.home h, src.listed_building l WHERE l.list_entry = %s "
-                        "AND h.street = %s AND ST_DWithin(h.geom, l.geom_point, 80)", (entry, street)).fetchone()[0]
-                    why = ("no EPC home with a number in range within 80 m" if n_on_street
-                           else "no EPC home on this street within 80 m")
+                n_on_street = c.execute(
+                    "SELECT count(*) FROM src.home h, src.listed_building l WHERE l.list_entry = %s "
+                    "AND h.street = ANY(%s) AND ST_DWithin(h.geom, l.geom_point, 80)", (entry, study)).fetchone()[0]
+                why = ("no EPC home with a number in range within 80 m" if n_on_street
+                       else "no EPC home on this street within 80 m")
             lines.append(f"| {entry} | {name} | {grade} | {rng} | {street} | {why} | {nearest} |")
 
     text = "\n".join(lines) + "\n"

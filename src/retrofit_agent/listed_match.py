@@ -6,21 +6,36 @@ import re
 NUM = r"\d+[A-Z]?"
 
 
-def parse_entry_numbers(name: str) -> tuple[set[str], str] | None:
-    """'4-15, WALTON STREET' -> ({'4',...,'15'}, 'WALTON STREET'); '1, 1A AND 2, WALTON STREET' -> ({'1','1A','2'}, ...).
-    Returns None when the name is not an address (e.g. 'CHURCH OF ST BARNABAS')."""
-    m = re.match(rf"^\s*((?:{NUM})(?:\s*(?:-|,|AND)\s*{NUM})*)\s*,\s*(.+?)\s*$", name.upper())
+def _parse_group(text: str) -> tuple[set[str], str] | None:
+    m = re.match(rf"^\s*(?:NOS?\.?\s*)?((?:{NUM})(?:\s*(?:-|,|AND|TO)\s*{NUM})*)\s*,\s*(.+?)\s*$", text)
     if not m:
         return None
     nums_part, street = m.group(1), m.group(2)
     nums: set[str] = set()
     for chunk in re.split(r"\s*(?:,|AND)\s*", nums_part):
-        if "-" in chunk:
-            a, b = (int(re.match(r"\d+", x).group()) for x in chunk.split("-"))
+        if re.search(r"-|\bTO\b", chunk):
+            a, b = (int(re.match(r"\d+", x.strip()).group()) for x in re.split(r"-|\bTO\b", chunk))
             nums.update(str(i) for i in range(a, b + 1))
         elif chunk:
             nums.add(chunk.strip())
     return nums, street
+
+
+def parse_entry_addresses(name: str) -> list[tuple[set[str], str]]:
+    """Every (house numbers, street) group in an NHLE entry name; [] when the name is not an address.
+    '4-15, WALTON STREET' -> [({'4',...,'15'}, 'WALTON STREET')]
+    '1, 1A AND 2, WALTON STREET' -> [({'1','1A','2'}, 'WALTON STREET')]
+    'NOS. 2 TO 63, ST JOHN STREET AND 5, PUSEY STREET' -> [({'2',...,'63'}, 'ST JOHN STREET'), ({'5'}, 'PUSEY STREET')]
+    Every part must parse, so 'CHURCH OF ST BARNABAS' or a description with a number gives []."""
+    parts = re.split(r"(?<=[A-Z]{2})\s+AND\s+(?=(?:NOS?\.?\s*)?\d)", name.upper())
+    groups = [_parse_group(p) for p in parts]
+    return groups if groups and all(groups) else []
+
+
+def parse_entry_numbers(name: str) -> tuple[set[str], str] | None:
+    """The first group of parse_entry_addresses, or None."""
+    groups = parse_entry_addresses(name)
+    return groups[0] if groups else None
 
 
 def house_number(address: str, street: str) -> str | None:

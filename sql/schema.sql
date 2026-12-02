@@ -134,6 +134,7 @@ CREATE TABLE src.listed_home_match (
   uprn       bigint NOT NULL,
   list_entry bigint NOT NULL REFERENCES src.listed_building,
   method     text   NOT NULL,
-  detail     text,
+  detail     text,                -- shown to the LLM: never contains the matched house number
+  house_no   text,                -- local audit only (make listed-report)
   PRIMARY KEY (uprn, list_entry)
 );

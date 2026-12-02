@@ -1,4 +1,4 @@
-from retrofit_agent.listed_match import house_number, matches, parse_entry_numbers
+from retrofit_agent.listed_match import house_number, matches, parse_entry_addresses, parse_entry_numbers
 
 
 def test_range():
@@ -22,3 +22,11 @@ def test_house_number_and_flats():
     nums, _ = parse_entry_numbers("96-101, WALTON STREET")
     assert matches(nums, "98A") and not matches(nums, "102")
     assert not matches({"119A"}, "119")
+
+
+def test_nos_to_range_and_multiple_streets():
+    groups = parse_entry_addresses("NOS. 2 TO 63, ST JOHN STREET AND 5, PUSEY STREET")
+    assert groups == [({str(i) for i in range(2, 64)}, "ST JOHN STREET"), ({"5"}, "PUSEY STREET")]
+    assert parse_entry_addresses("NO. 7, EXAMPLE ROAD") == [({"7"}, "EXAMPLE ROAD")]
+    assert parse_entry_addresses("1, 1A AND 2, WALTON STREET") == [({"1", "1A", "2"}, "WALTON STREET")]
+    assert parse_entry_addresses("WORCESTER COLLEGE, BOUNDARY WALL STRETCHING 60 YARDS SOUTH TO THE GATE") == []
