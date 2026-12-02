@@ -5,12 +5,11 @@ import csv
 import datetime as dt
 import glob
 import json
-import re
 
 import psycopg
 
 from retrofit_agent.listed_match import house_number, matches, parse_entry_addresses
-from retrofit_agent.config import DATABASE_URL, EPC_DIR, EXTRACT, ROOT, STUDY_STREETS
+from retrofit_agent.config import DATABASE_URL, EPC_DIR, EXTRACT, ROOT, study_street_of
 
 OGL = "Open Government Licence v3.0"
 G4326 = "ST_Multi(ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326), 27700))"
@@ -42,8 +41,7 @@ def scalar(v):
 
 
 def street_of(address: str) -> str | None:
-    up = address.upper()
-    return next((s for s in STUDY_STREETS if re.search(rf"\b{s}\b", up)), None)
+    return study_street_of(address)
 
 
 def load(cur: psycopg.Cursor) -> dict[str, int]:

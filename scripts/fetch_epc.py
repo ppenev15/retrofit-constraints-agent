@@ -15,13 +15,12 @@ from __future__ import annotations
 
 import csv
 import json
-import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
-from retrofit_agent.config import EPC_DIR, EXTRACT, STUDY_STREETS, secret
+from retrofit_agent.config import EPC_DIR, EXTRACT, STUDY_STREETS, secret, study_street_of
 
 BASE = "https://api.get-energy-performance-data.communities.gov.uk"
 
@@ -62,7 +61,7 @@ def search_street(c: httpx.Client, street: str) -> list[dict]:
 
 def on_street(row: dict, street: str) -> bool:
     addr = " ".join(filter(None, [row.get(f"addressLine{i}") for i in range(1, 5)])).upper()
-    return re.search(rf"\b{re.escape(street)}\b", addr) is not None
+    return study_street_of(addr) == street
 
 
 def main() -> None:

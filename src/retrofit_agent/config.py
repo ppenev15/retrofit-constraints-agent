@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -33,6 +34,18 @@ STUDY_STREETS = [
     "EAST STREET",
     "BRIDGE STREET",
 ]
+
+
+def study_street_of(address: str) -> str | None:
+    """The study street an address is on, or None.
+
+    The street name must follow the start, a comma or a house number, so a longer street that ends
+    the same way does not count: "10 Hythe Bridge Street" is not Bridge Street (Osney)."""
+    up = address.upper()
+    for s in STUDY_STREETS:
+        if re.search(rf"(?:^|,|\b\d+[A-Z]?)\s*{re.escape(s)}\b", up):
+            return s
+    return None
 
 
 def secret(name: str) -> str | None:

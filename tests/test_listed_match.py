@@ -30,3 +30,12 @@ def test_nos_to_range_and_multiple_streets():
     assert parse_entry_addresses("NO. 7, EXAMPLE ROAD") == [({"7"}, "EXAMPLE ROAD")]
     assert parse_entry_addresses("1, 1A AND 2, WALTON STREET") == [({"1", "1A", "2"}, "WALTON STREET")]
     assert parse_entry_addresses("WORCESTER COLLEGE, BOUNDARY WALL STRETCHING 60 YARDS SOUTH TO THE GATE") == []
+
+
+def test_study_street_excludes_longer_street_names():
+    from retrofit_agent.config import study_street_of
+    assert study_street_of("Flat 3, 912 Hythe Bridge Street") is None
+    assert study_street_of("912 Bridge Street") == "BRIDGE STREET"
+    assert study_street_of("Flat 2, Sample Court, Bridge Street") == "BRIDGE STREET"
+    assert study_street_of("900-902, Walton Street") == "WALTON STREET"
+    assert study_street_of("Great Clarendon Street") == "GREAT CLARENDON STREET"

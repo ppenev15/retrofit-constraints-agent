@@ -11,7 +11,7 @@ import subprocess
 
 import pytest
 
-from retrofit_agent.config import EPC_DIR, ROOT, STUDY_STREETS
+from retrofit_agent.config import EPC_DIR, ROOT, study_street_of
 from retrofit_agent.privacy import core_addresses, find_in_text
 
 CERTS = sorted((EPC_DIR / "certs").glob("*.json")) if (EPC_DIR / "certs").exists() else []
@@ -23,7 +23,7 @@ def epc_identifiers() -> tuple[frozenset[str], frozenset[str]]:
     for p in CERTS:
         d = json.loads(p.read_text())["data"]
         addr = ", ".join(filter(None, [d.get(f"address_line_{i}") for i in range(1, 5)]))
-        street = next((s for s in STUDY_STREETS if s in addr.upper()), None)
+        street = study_street_of(addr)
         if street:
             cores |= core_addresses(addr, street)
         if d.get("postcode"):
