@@ -47,3 +47,9 @@ def test_cache_breakpoints_mark_system_and_last_text_message():
     marked = [i for i, m in enumerate(out) if isinstance(m["content"], list)]
     assert marked == [0, 3] and out[0]["content"][0]["cache_control"] == {"type": "ephemeral"}
     assert msgs[0]["content"] == "sys"  # input not mutated
+
+
+def test_cache_breakpoints_system_only():
+    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "q"}]
+    out = llm._cache_breakpoints(msgs, last=False)
+    assert isinstance(out[0]["content"], list) and out[1]["content"] == "q"

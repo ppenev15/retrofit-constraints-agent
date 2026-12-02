@@ -91,7 +91,7 @@ class OpenRouter:
 
     def chat(self, model, messages, tools, temperature, max_tokens, response_format=None, cache=False) -> dict:
         if cache and model.startswith("anthropic/"):
-            messages = _cache_breakpoints(messages)
+            messages = _cache_breakpoints(messages, last=cache != "system")
         body: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature,
                                 "max_tokens": max_tokens, "usage": {"include": True}}
         if tools:
@@ -110,14 +110,15 @@ class OpenRouter:
         return r.json()
 
 
-def _cache_breakpoints(messages: list[dict]) -> list[dict]:
-    """Anthropic prompt caching via OpenRouter: mark the system prompt (caches tools + system) and the
-    last text message (caches the conversation so far for the next loop step). Max 4 breakpoints."""
+def _cache_breakpoints(messages: list[dict], last: bool = True) -> list[dict]:
+    """Anthropic prompt caching via OpenRouter: mark the system prompt (caches tools + system) and, with
+    last=True, the last text message (caches the conversation so far for the next loop step). A one-off
+    call (the final answer) uses last=False: its tail is never reused, so writing it only costs."""
     def mark(m: dict) -> dict:
         return {**m, "content": [{"type": "text", "text": m["content"], "cache_control": {"type": "ephemeral"}}]}
     out = list(messages)
     idx = [i for i, m in enumerate(out) if isinstance(m.get("content"), str) and m["content"]]
-    marks = {i for i in idx if out[i]["role"] == "system"} | ({idx[-1]} if idx else set())
+    marks = {i for i in idx if out[i]["role"] == "system"} | ({idx[-1]} if idx and last else set())
     return [mark(m) if i in marks else m for i, m in enumerate(out)]
 
 
@@ -141,8 +142,11 @@ def _cache_key(model: str, messages: list[dict], tools, temperature: float, max_
 def complete(role: str, messages: list[dict], tools: list[dict] | None = None,
              temperature: float = 0.0, max_tokens: int = 1500, run_id: str | None = None,
              use_cache: bool = True, response_format: dict | None = None,
-             prompt_cache: bool = True) -> LLMResult:
-    """role: 'extract' / 'loop' (small model) or 'answer' (large model)."""
+             prompt_cache: bool | str = True) -> LLMResult:
+    """role: 'extract' / 'loop' (small model) or 'answer' (large model).
+    prompt_cache: True (system + latest message), "system" (system prompt only) or False.
+    RETROFIT_LLM_CACHE=0 bypasses the local result cache (still writes it), e.g. to measure cost."""
+    use_cache = use_cache and os.environ.get("RETROFIT_LLM_CACHE") != "0"
     model = MODELS[role]
     key = _cache_key(model, messages, tools, temperature, max_tokens, response_format)
     path = CACHE_DIR / "llm" / f"{key}.json"

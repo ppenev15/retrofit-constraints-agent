@@ -164,7 +164,8 @@ def answer(question: str, max_steps: int = 6) -> AgentRun:
                          for tc, o in zip(run.tool_calls, run.tool_outputs))
     r = llm.complete("answer", [{"role": "system", "content": ANSWER_SYSTEM},
                                 {"role": "user", "content": f"{user}\n\nTool results:\n{evidence or '(none)'}"}],
-                     response_format=CLAIMS_FORMAT, max_tokens=2000, run_id=run.run_id)
+                     response_format=CLAIMS_FORMAT, max_tokens=2000, run_id=run.run_id,
+                     prompt_cache="system")  # one-off call: cache the shared system prompt only
     try:
         text = (r.message.get("content") or "").strip().removeprefix("```json").removesuffix("```").strip()
         claims = json.loads(text).get("claims") or []

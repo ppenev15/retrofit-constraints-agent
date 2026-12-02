@@ -31,7 +31,11 @@ question ─► (local) address → UPRN ─► small model: extract ─► smal
   - model routing: `extract` and `loop` → small (`anthropic/claude-haiku-5.5`), `answer` → large
     (`anthropic/claude-sonnet-5.5`)
   - an on-disk result cache
-  - Anthropic prompt caching (`cache_control` on the system prompt and the latest message)
+  - Anthropic prompt caching: on the system prompt and the latest message in the tool loop, and on the
+    system prompt only for the one-off final answer. Measured on 3 homes: the small model's loop reads
+    ~1.2–1.3k cached tokens per step. OpenRouter routed the final calls across providers (Google, Azure),
+    and only 1 of 6 has read the cached system prompt, so there caching costs ~$0.0005 per call more than
+    it saves unless the provider is pinned.
   - parallel area runs
   - logging to `logs/llm_usage.jsonl`: tokens, cache-read and cache-write tokens, the OpenRouter generation id,
     and cost. Cost is OpenRouter's own per-request `usage.cost`, never a local price table.
