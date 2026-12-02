@@ -69,6 +69,13 @@ examples, screenshots and write-ups must never pair an address with EPC data or 
 - **Roof area**: OS Open Map Local merges terraces into one footprint, so roof share = footprint ÷ OS UPRNs
   in it (capped at half the EPC floor area for houses). Roof orientation is unknown, so PVGIS is run for
   south and east planes.
+- **PVGIS gets a 100 m grid cell, not the home**: each home is snapped to the centre of its 100 m British
+  National Grid cell, and PVGIS is asked for 1 kWp there (output scales linearly with kWp). One cached
+  result per cell and aspect serves every home in the cell. Effect on yield: for 20 cached
+  exact-coordinate results (10 homes, south and east), the cell-centre yield was identical to 0.1
+  kWh/kWp (0.00% difference; points moved 19–58 m). PVGIS radiation data is far coarser than 100 m;
+  its terrain horizon is now taken at the cell centre, which made no measurable difference on flat
+  ground here. Shading from nearby buildings is not modelled either way.
 - **Article 4 codes** come from planning.data.gov.uk's mapping of older directions (1993, 2011) onto
   current GPDO classes.
 - Only homes with an EPC are in scope (addresses come from EPC records).

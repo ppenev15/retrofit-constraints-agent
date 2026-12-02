@@ -363,10 +363,11 @@ def assess_solar_pv(uprn: int) -> dict:
         return ev.out(result)
     with _conn() as c, c.cursor() as cur:
         h = _home(cur, uprn)
-    south = pvgis.pvcalc(h["lat"], h["lon"], kwp, aspect=0)
-    east = pvgis.pvcalc(h["lat"], h["lon"], kwp, aspect=-90)
+    south = pvgis.pvcalc(h["x"], h["y"], kwp, aspect=0)
+    east = pvgis.pvcalc(h["x"], h["y"], kwp, aspect=-90)
     for r in (south, east):
-        ev.cite(r["id"], {"source": "PVGIS (EU JRC) PVcalc", "request": r["request"], "url": r["url"],
+        ev.cite(r["id"], {"source": "PVGIS (EU JRC) PVcalc, 1 kWp at the 100 m grid cell centre",
+                          "request": r["request"], "kwh_per_kwp": r["kwh_per_kwp"], "url": r["url"],
                           "radiation_db": r["radiation_db"]})
     result.update(estimated_kwp=kwp, annual_kwh_south=south["annual_kwh"], annual_kwh_east=east["annual_kwh"])
     ev.fact(f"~{kwp} kWp system: about {east['annual_kwh']}-{south['annual_kwh']} kWh/year "
