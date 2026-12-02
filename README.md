@@ -6,25 +6,41 @@ An LLM tool-use agent that answers, for homes on six streets in Jericho and Osne
 - **which planning constraints apply**: conservation area, Article 4 direction, listed building, flood zone
 
 **Every claim cites a source record id**, such as `[CA:44015795]`, `[NHLE:1047101]` or
-`[FZ:Flood_Zones_2_3_Rivers_and_Sea.116654]`. A deterministic grounding check
-(`src/retrofit_agent/grounding.py`) rejects any answer that mentions a constraint without a record id of
-the matching kind, or that cites an id no tool returned. A "not found" result cites the dataset that was
-checked (`DS:<dataset>@<date>`).
+`[FZ:Flood_Zones_2_3_Rivers_and_Sea.116654]`. The model returns its answer as structured claims
+(`{"section", "text", "ids"}`, a strict JSON schema). Code then checks every claim, with no LLM involved:
+- Each id must have been returned by a tool in this run. Unknown ids are stripped.
+- A claim that mentions a constraint must cite a record of that kind.
+- A claim left with no valid id is dropped and listed as **unsupported**.
+
+Code renders the kept claims as text. The sentence-level grounding checker
+(`src/retrofit_agent/grounding.py`) runs on the rendered text as a second line of defence. A "not found"
+result cites the dataset that was checked (`DS:<dataset>@<date>`).
 
 ## Architecture
 
 ```
-question ─► small model: extract intent ─► large model tool loop ─► answer ─► grounding check ─► (1 repair) ─► answer
-                                              │
-                         tools (pure Python + PostGIS, no LLM)
-                         search_homes · get_home_profile · get_planning_constraints
-                         assess_heat_pump · assess_solar_pv (PVGIS at runtime) · assess_wall_insulation
+question ─► (local) address → UPRN ─► small model: extract ─► small model: tool loop ─► large model: claims (JSON)
+                                                                   │                          │
+                              tools (pure Python + PostGIS, no LLM)│     code: validate ids, drop unsupported,
+                              search_homes · get_home_profile ·    │     render text, grounding check (2nd line)
+                              get_planning_constraints · assess_heat_pump ·
+                              assess_solar_pv (PVGIS, 100 m cell) · assess_wall_insulation
 ```
 
-- `src/retrofit_agent/llm.py` is the only provider-specific module (OpenRouter today). It handles model
-  routing (`extract` → small, `answer` → large), an on-disk result cache, parallel area runs, and token +
-  cost logging to `logs/llm_usage.jsonl`. It makes no call unless `OPENROUTER_API_KEY` is set, and
-  `RETROFIT_ALLOW_LLM=0` is a hard kill switch.
+- `src/retrofit_agent/llm.py` is the only provider-specific module (OpenRouter today). It handles:
+  - model routing: `extract` and `loop` → small (`anthropic/claude-haiku-5.5`), `answer` → large
+    (`anthropic/claude-sonnet-5.5`)
+  - an on-disk result cache
+  - Anthropic prompt caching (`cache_control` on the system prompt and the latest message)
+  - parallel area runs
+  - logging to `logs/llm_usage.jsonl`: tokens, cache-read and cache-write tokens, the OpenRouter generation id,
+    and cost. Cost is OpenRouter's own per-request `usage.cost`, never a local price table.
+
+  It makes no call unless `OPENROUTER_API_KEY` is set, and `RETROFIT_ALLOW_LLM=0` is a hard kill switch.
+  OpenRouter's key counter (`GET /api/v1/key`) lags behind the per-request costs by a few minutes. Use
+  the log, or `GET /api/v1/generation?id=…`, to reconcile.
+- Tool output sent to the model is trimmed to `result` + `facts` (ids included). Citation metadata stays
+  local, and no address or postcode is ever sent (`src/retrofit_agent/privacy.py`).
 - `src/retrofit_agent/rules.py` holds short summaries of the planning rules (GPDO Parts 1 and 14, Article 4,
   listed building consent) and the heuristics used, each with a link. Answers cite them as `RULE:<id>`.
   They are not legal advice.

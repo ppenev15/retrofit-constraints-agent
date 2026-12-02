@@ -5,8 +5,8 @@ this machine; addresses are filled in locally for display only.
 
 - `pseudonymize(text)`  replaces every known EPC address with "UPRN <n>" and every EPC postcode with
                         "<postcode>" (used on the user's question before it is sent).
-- `for_llm(tool_out)`   the tool output as the LLM sees it: no address/postcode fields, no "Address:" fact,
-                        then pseudonymized as a final pass.
+- `for_llm(tool_out)`   the tool output as the LLM sees it: result + facts only (no citation metadata), no
+                        address/postcode fields, no "Address:" fact, then pseudonymized as a final pass.
 - `find_leaks(obj)`     every EPC address/postcode found in any string inside obj (JSON strings are
                         parsed and searched too). llm.complete refuses to send a request with any hit.
 - `localize(text)`      local display only: "UPRN <n>" -> "<address> (UPRN <n>)".
@@ -154,6 +154,9 @@ def _drop_address_fields(obj):
 def for_llm(tool_out: dict) -> str:
     """Tool output as sent to the LLM (JSON string): UPRNs and open-data ids only."""
     out = _drop_address_fields(copy.deepcopy(tool_out))
+    # Trim: the model needs the verdict fields and the facts with their ids. Citation metadata (source
+    # names, URLs, licences) stays local; it was ~65% of each tool output.
+    out = {k: v for k, v in out.items() if k in ("result", "facts", "error")}
     if isinstance(out.get("facts"), list):
         out["facts"] = [f for f in out["facts"] if not str(f.get("claim", "")).startswith("Address:")]
     return pseudonymize(json.dumps(out, default=str))

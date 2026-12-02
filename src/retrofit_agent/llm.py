@@ -1,7 +1,10 @@
 """The only module that talks to an LLM provider. Swap providers by adding a Provider class.
 
-Features: model routing (small model for extraction, large for the final answer), on-disk
-result cache, parallel requests, token + cost logging to logs/llm_usage.jsonl.
+Features: model routing (small model for extraction and the tool loop, large for the final answer),
+on-disk result cache, prompt caching (Anthropic models on OpenRouter), parallel requests, and token +
+cost logging to logs/llm_usage.jsonl. Cost is OpenRouter's own per-request `usage.cost` (what the
+request was billed), never computed from a local price table; the generation id is logged so each row
+can be checked against GET /api/v1/generation.
 
 Privacy guard: every request is scanned with privacy.find_leaks before it is sent; a request that
 contains an EPC address or postcode raises PrivacyViolation and nothing is sent.
@@ -25,9 +28,12 @@ from retrofit_agent.config import CACHE_DIR, ROOT, secret
 
 # Model routing. Ids are OpenRouter slugs; check them against https://openrouter.ai/models
 # before the first real run and override via env without touching code.
+_SMALL = os.environ.get("RETROFIT_MODEL_SMALL", "anthropic/claude-haiku-5.5")
+_LARGE = os.environ.get("RETROFIT_MODEL_LARGE", "anthropic/claude-sonnet-5.5")
 MODELS = {
-    "extract": os.environ.get("RETROFIT_MODEL_SMALL", "anthropic/claude-haiku-5.5"),
-    "answer": os.environ.get("RETROFIT_MODEL_LARGE", "anthropic/claude-sonnet-5.5"),
+    "extract": _SMALL,
+    "loop": os.environ.get("RETROFIT_MODEL_LOOP", _SMALL),   # tool selection
+    "answer": _LARGE,                                         # final structured answer
 }
 USAGE_LOG = ROOT / "logs" / "llm_usage.jsonl"
 
@@ -56,13 +62,17 @@ class LLMResult:
     cost_usd: float | None
     cached: bool
     latency_s: float
+    generation_id: str | None = None
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
 
 
 class Provider(Protocol):
     name: str
 
     def chat(self, model: str, messages: list[dict], tools: list[dict] | None,
-             temperature: float, max_tokens: int) -> dict: ...
+             temperature: float, max_tokens: int, response_format: dict | None = None,
+             cache: bool = False) -> dict: ...
 
 
 class OpenRouter:
@@ -79,20 +89,36 @@ class OpenRouter:
             "X-Title": "retrofit-constraints-agent",
         })
 
-    def chat(self, model, messages, tools, temperature, max_tokens) -> dict:
+    def chat(self, model, messages, tools, temperature, max_tokens, response_format=None, cache=False) -> dict:
+        if cache and model.startswith("anthropic/"):
+            messages = _cache_breakpoints(messages)
         body: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature,
                                 "max_tokens": max_tokens, "usage": {"include": True}}
         if tools:
             body["tools"] = tools
+        if response_format:  # structured output (JSON schema)
+            body["response_format"] = response_format
         for attempt in range(4):
             r = self._http.post(self.URL, json=body)
             if r.status_code in (429, 502, 503):
                 time.sleep(2 ** attempt)
                 continue
-            r.raise_for_status()
+            if r.is_error:  # provider error text, no request body
+                raise httpx.HTTPStatusError(f"{r.status_code}: {r.text[:500]}", request=r.request, response=r)
             return r.json()
         r.raise_for_status()
         return r.json()
+
+
+def _cache_breakpoints(messages: list[dict]) -> list[dict]:
+    """Anthropic prompt caching via OpenRouter: mark the system prompt (caches tools + system) and the
+    last text message (caches the conversation so far for the next loop step). Max 4 breakpoints."""
+    def mark(m: dict) -> dict:
+        return {**m, "content": [{"type": "text", "text": m["content"], "cache_control": {"type": "ephemeral"}}]}
+    out = list(messages)
+    idx = [i for i, m in enumerate(out) if isinstance(m.get("content"), str) and m["content"]]
+    marks = {i for i in idx if out[i]["role"] == "system"} | ({idx[-1]} if idx else set())
+    return [mark(m) if i in marks else m for i, m in enumerate(out)]
 
 
 _provider: Provider | None = None
@@ -105,17 +131,20 @@ def provider() -> Provider:
     return _provider
 
 
-def _cache_key(model: str, messages: list[dict], tools, temperature: float, max_tokens: int) -> str:
-    blob = json.dumps([model, messages, tools, temperature, max_tokens], sort_keys=True, default=str)
+def _cache_key(model: str, messages: list[dict], tools, temperature: float, max_tokens: int,
+               response_format: dict | None = None) -> str:
+    parts = [model, messages, tools, temperature, max_tokens] + ([response_format] if response_format else [])
+    blob = json.dumps(parts, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
 def complete(role: str, messages: list[dict], tools: list[dict] | None = None,
              temperature: float = 0.0, max_tokens: int = 1500, run_id: str | None = None,
-             use_cache: bool = True) -> LLMResult:
-    """role: 'extract' (small model) or 'answer' (large model)."""
+             use_cache: bool = True, response_format: dict | None = None,
+             prompt_cache: bool = True) -> LLMResult:
+    """role: 'extract' / 'loop' (small model) or 'answer' (large model)."""
     model = MODELS[role]
-    key = _cache_key(model, messages, tools, temperature, max_tokens)
+    key = _cache_key(model, messages, tools, temperature, max_tokens, response_format)
     path = CACHE_DIR / "llm" / f"{key}.json"
     t0 = time.time()
     if use_cache and path.exists():
@@ -123,14 +152,18 @@ def complete(role: str, messages: list[dict], tools: list[dict] | None = None,
     else:
         p = provider()                      # raises LLMUnavailable first when there is no key
         check_outgoing(messages, tools)     # raises PrivacyViolation; nothing is sent
-        raw, cached = p.chat(model, messages, tools, temperature, max_tokens), False
+        raw, cached = p.chat(model, messages, tools, temperature, max_tokens,
+                             response_format=response_format, cache=prompt_cache), False
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(raw))
     usage = raw.get("usage") or {}
     res = LLMResult(
         message=raw["choices"][0]["message"], model=raw.get("model", model),
         prompt_tokens=usage.get("prompt_tokens", 0), completion_tokens=usage.get("completion_tokens", 0),
-        cost_usd=usage.get("cost"), cached=cached, latency_s=round(time.time() - t0, 3))
+        cost_usd=usage.get("cost"), cached=cached, latency_s=round(time.time() - t0, 3),
+        generation_id=raw.get("id"),
+        cache_read_tokens=(usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0,
+        cache_write_tokens=(usage.get("prompt_tokens_details") or {}).get("cache_write_tokens") or 0)
     _log(role, res, run_id)
     return res
 
@@ -140,8 +173,10 @@ def _log(role: str, r: LLMResult, run_id: str | None) -> None:
     with open(USAGE_LOG, "a") as f:
         f.write(json.dumps({"ts": time.time(), "run_id": run_id, "role": role, "model": r.model,
                             "prompt_tokens": r.prompt_tokens, "completion_tokens": r.completion_tokens,
+                            "cache_read_tokens": 0 if r.cached else r.cache_read_tokens,
+                            "cache_write_tokens": 0 if r.cached else r.cache_write_tokens,
                             "cost_usd": 0.0 if r.cached else r.cost_usd, "cached": r.cached,
-                            "latency_s": r.latency_s}) + "\n")
+                            "generation_id": r.generation_id, "latency_s": r.latency_s}) + "\n")
 
 
 def map_parallel(fn, items: list, max_workers: int = 6) -> list:
@@ -164,4 +199,6 @@ def usage_summary(run_id: str | None = None) -> dict:
     return {"calls": len(rows), "cached": sum(r["cached"] for r in rows),
             "prompt_tokens": sum(r["prompt_tokens"] for r in rows),
             "completion_tokens": sum(r["completion_tokens"] for r in rows),
+            "cache_read_tokens": sum(r.get("cache_read_tokens", 0) for r in rows),
+            "cache_write_tokens": sum(r.get("cache_write_tokens", 0) for r in rows),
             "cost_usd": round(sum(r["cost_usd"] or 0 for r in rows), 6)}

@@ -31,7 +31,8 @@ def run_one(q):
     r = answer(text)
     cited = set(grounding.CITE_RE.findall(r.answer))
     row = {"id": q["id"], "type": q["type"], "label_status": q["label_status"], "answer": r.answer,
-           "grounding_ok": not r.grounding_issues, "issues": r.grounding_issues, "usage": r.usage}
+           "grounding_ok": not r.grounding_issues, "issues": r.grounding_issues,
+           "claims": len(r.claims), "unsupported": r.unsupported, "usage": r.usage}
     exp = q["expected"].get("constraints")
     if exp:
         ids = [i for v in exp.values() for i in v["ids"]]
@@ -51,7 +52,9 @@ with open(out, "w") as f:
 ok = [r for r in rows if isinstance(r, dict)]
 checked = [r for r in ok if r["label_status"] == "checked"]
 print(f"questions: {len(qs)}  errors: {len(qs) - len(ok)}")
-print(f"grounding_ok: {sum(r['grounding_ok'] for r in ok)}/{len(ok)}")
+print(f"grounding_ok (second-line checker): {sum(r['grounding_ok'] for r in ok)}/{len(ok)}")
+print(f"unsupported claims dropped: {sum(len(r['unsupported']) for r in ok)} "
+      f"of {sum(r['claims'] + len(r['unsupported']) for r in ok)}")
 rec = [r["constraint_recall"] for r in checked if r.get("constraint_recall") is not None]
 print(f"constraint recall (checked labels only, n={len(rec)}): {sum(rec) / len(rec):.3f}" if rec
       else "constraint recall: no checked labels yet")

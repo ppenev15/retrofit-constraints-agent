@@ -47,6 +47,12 @@ def check(answer: str, known_ids: set[str]) -> list[Issue]:
     return issues
 
 
+def missing_constraint_kinds(text: str, ids: list[str]) -> list[str]:
+    """Constraint kinds mentioned in text (as a whole) with no id of the matching kind in ids."""
+    return [name for name, (pat, prefixes) in CONSTRAINTS.items()
+            if pat.search(text) and not any(i.startswith(prefixes) for i in ids)]
+
+
 def known_ids_from(tool_outputs: list[dict]) -> set[str]:
     ids: set[str] = set()
     for o in tool_outputs:

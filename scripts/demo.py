@@ -23,5 +23,13 @@ for uprn, q in EXAMPLES:
     run = answer(q.format(home=f"UPRN {uprn}"))
     print("=" * 100, display(f"\nQ: {run.question_sent}\n\n{run.answer}\n"))
     print("tools:", [c["name"] for c in run.tool_calls])
-    print("grounding issues:", run.grounding_issues or "none")
+    print(f"claims kept: {len(run.claims)}  unsupported (dropped): {len(run.unsupported)}"
+          f"  invalid ids stripped: {run.stripped_ids or 'none'}")
+    for u in run.unsupported:
+        print(display(f"  UNSUPPORTED [{u['section']}] {u['text']}  ids={u['ids']}  ({u['reason']})"))
+    print("second-line checker issues:", run.grounding_issues or "none")
     print("usage:", run.usage)
+
+from retrofit_agent import llm  # noqa: E402
+
+print("=" * 100, "\ntotal:", llm.usage_summary())

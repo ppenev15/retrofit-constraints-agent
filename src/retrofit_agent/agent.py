@@ -1,35 +1,71 @@
-"""Tool-use agent. Small model extracts intent; large model runs the tool loop and writes the answer;
-the deterministic grounding check rejects uncited constraint claims (one repair round, then flagged)."""
+"""Tool-use agent.
+
+1. extract (small model): parse the request.
+2. loop    (small model): choose and call tools until it has the evidence.
+3. answer  (large model): structured output (strict JSON schema) {"claims": [{section, text, ids}]},
+   given the question and the (trimmed) tool facts.
+4. Code validates every claim (no LLM): each id must have been returned by a tool, and a claim that
+   mentions a constraint must cite a record of that kind. Invalid ids are stripped; a claim left with
+   no valid id, or failing the constraint rule, is dropped and listed as "unsupported".
+5. Code renders the kept claims as text; the sentence-level grounding checker runs on that text as a
+   second line of defence.
+
+Homes go to the LLM by UPRN only (see privacy.py); llm.complete refuses any request with an EPC
+address or postcode in it.
+"""
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from dataclasses import dataclass, field
 
 from retrofit_agent import grounding, llm, privacy
 from retrofit_agent.tools import TOOL_SCHEMAS, TOOLS, search_homes
 
-SYSTEM = """You answer questions about retrofit (air source heat pump, solar PV, wall insulation) and
-planning constraints (conservation area, Article 4 direction, listed building, flood zone) for homes on a
-few streets in Jericho and Osney Town, Oxford.
+SCOPE = """Questions are about retrofit (air source heat pump, solar PV, wall insulation) and planning
+constraints (conservation area, Article 4 direction, listed building, flood zone) for homes on a few
+streets in Jericho and Osney Town, Oxford. Homes are identified by UPRN only: you never see addresses
+or postcodes; refer to a home as "UPRN <number>" and never ask for or guess an address."""
 
-Rules:
-- Homes are identified by UPRN only. You never see addresses or postcodes; refer to a home as
-  "UPRN <number>" and never ask for or guess its address.
-- Use the tools. Only state facts that appear in tool output "facts"/"result".
-- After every factual sentence, cite the supporting ids in square brackets exactly as given, e.g.
-  [CA:44015795] [EPC:0000-0000-0000-0000-0000].
-- Never say a constraint applies without its record id. If a tool says "none_found", say it was not found
-  in the dataset checked and cite the DS: id.
-- Article 4 records with "relevant_to_retrofit": false (e.g. Oxford's city-wide HMO direction) may be
-  listed as constraints but must not be used to justify a retrofit verdict.
-- RULE: ids are summaries, not legal advice; say the user should confirm with Oxford City Council.
-- If the home is not found, say so. Do not guess.
-Keep the answer short: a verdict per measure, then constraints, then caveats."""
+LOOP_SYSTEM = SCOPE + """
+
+Your job is only to gather evidence with the tools; another step writes the answer.
+- For a question about one home: call get_planning_constraints and the assess_* tool for each measure
+  asked about (all three if none is named); call get_home_profile if building or energy facts are asked.
+- For a street question: call search_homes, then the tools needed for the homes listed.
+- Call independent tools in parallel. When you have the evidence (or the home is not found, or the
+  question is out of scope), reply with the single word DONE."""
+
+ANSWER_SYSTEM = SCOPE + """
+
+Write the answer as JSON: {"claims": [...]}. Each claim is ONE sentence of plain
+text (no ids or brackets in the text) plus "ids": the record ids from the tool facts that support it,
+copied exactly (e.g. CA:44015795, EPC:0000-0000-0000-0000-0000, RULE:LBC, DS:flood-zone@2026-12-01).
+- Only state what the tool facts/results say. A claim with no supporting id will be dropped.
+- A claim that mentions a conservation area, Article 4, a listing or a flood zone must cite that
+  record (CA:, A4:, NHLE:, FZ:), or the DS: id when the tool found none.
+- Article 4 records with "relevant_to_retrofit": false (e.g. the city-wide HMO direction) may be listed
+  as constraints but must not be used to justify a retrofit verdict.
+- RULE: ids are summaries, not legal advice: add a caveat claim (citing the RULE ids used) that the
+  user should confirm with Oxford City Council.
+- If the home was not found or the question is out of scope, say so in one claim citing the DS: or
+  UPRN: id you have; if you have no id at all, submit no claims.
+- Sections: "verdict" (one or two per measure), "constraints", "caveats". Keep it short."""
 
 EXTRACT = """Extract the request as JSON with keys: "uprn" (integer or null), "street" (string or null),
 "measures" (subset of ["heat_pump","solar_pv","wall_insulation","constraints"]; all if unspecified).
 Reply with JSON only."""
+
+CLAIMS_FORMAT = {"type": "json_schema", "json_schema": {"name": "answer", "strict": True, "schema": {
+    "type": "object", "additionalProperties": False, "required": ["claims"], "properties": {"claims": {
+        "type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["section", "text", "ids"],
+            "properties": {
+                "section": {"type": "string", "enum": ["verdict", "constraints", "caveats"]},
+                "text": {"type": "string", "description": "one sentence, no ids"},
+                "ids": {"type": "array", "items": {"type": "string"}}}}}}}}}
+SECTIONS = {"verdict": "Verdict", "constraints": "Constraints", "caveats": "Caveats"}
 
 
 @dataclass
@@ -37,18 +73,21 @@ class AgentRun:
     run_id: str
     question: str               # as typed (local only)
     question_sent: str = ""     # pseudonymized: what the LLM saw
-    answer: str = ""
+    answer: str = ""            # rendered from the kept claims
+    claims: list[dict] = field(default_factory=list)       # kept: {section, text, ids}
+    unsupported: list[dict] = field(default_factory=list)  # dropped: {section, text, ids, reason}
+    stripped_ids: list[str] = field(default_factory=list)  # invalid ids removed from kept claims
     intent: dict = field(default_factory=dict)
     tool_calls: list[dict] = field(default_factory=list)
     tool_outputs: list[dict] = field(default_factory=list)
-    grounding_issues: list[dict] = field(default_factory=list)
+    grounding_issues: list[dict] = field(default_factory=list)  # second-line checker on rendered text
     usage: dict = field(default_factory=dict)
 
 
 def extract_intent(question: str, run_id: str) -> dict:
     r = llm.complete("extract", [{"role": "system", "content": EXTRACT},
                                  {"role": "user", "content": question}], max_tokens=200, run_id=run_id)
-    text = (r.message.get("content") or "").strip().removeprefix("```json").removesuffix("```")
+    text = (r.message.get("content") or "").strip().removeprefix("```json").removesuffix("```").strip()
     try:
         return json.loads(text)
     except json.JSONDecodeError:
@@ -64,19 +103,54 @@ def _call_tool(name: str, args: dict) -> dict:
         return {"error": str(e)}
 
 
-def answer(question: str, max_steps: int = 8) -> AgentRun:
+def validate_claims(claims: list[dict], known: set[str]) -> tuple[list[dict], list[dict], list[str]]:
+    """-> (kept, unsupported, stripped ids). Deterministic; see module docstring."""
+    kept, unsupported, stripped = [], [], []
+    for c in claims:
+        text = grounding.CITE_RE.sub("", str(c.get("text", ""))).strip()
+        text = re.sub(r"\s+([.,;:])", r"\1", re.sub(r"\s{2,}", " ", text))
+        ids = [str(i).strip().strip("[]") for i in (c.get("ids") or [])]
+        good = list(dict.fromkeys(i for i in ids if i in known))
+        bad = [i for i in ids if i not in known]
+        section = c.get("section") if c.get("section") in SECTIONS else "caveats"
+        claim = {"section": section, "text": text, "ids": good}
+        if not text:
+            continue
+        if not good:
+            unsupported.append({**claim, "ids": ids, "reason": "no valid id" + (f" (unknown: {bad})" if bad else "")})
+            continue
+        missing = grounding.missing_constraint_kinds(text, good)
+        if missing:
+            unsupported.append({**claim, "reason": f"mentions {', '.join(missing)} without a matching record id"})
+            continue
+        stripped += bad
+        kept.append(claim)
+    return kept, unsupported, stripped
+
+
+def render(claims: list[dict]) -> str:
+    out = []
+    for sec, title in SECTIONS.items():
+        lines = [f"- {c['text']} " + " ".join(f"[{i}]" for i in c["ids"]) for c in claims if c["section"] == sec]
+        if lines:
+            out += [f"**{title}**", *lines, ""]
+    return "\n".join(out).strip()
+
+
+def answer(question: str, max_steps: int = 6) -> AgentRun:
     run = AgentRun(run_id=uuid.uuid4().hex[:12], question=question)
     run.question_sent = privacy.pseudonymize(question)  # a typed address becomes "UPRN <n>" locally
     run.intent = extract_intent(run.question_sent, run.run_id)
-    messages = [{"role": "system", "content": SYSTEM},
-                {"role": "user", "content": f"{run.question_sent}\n\n(parsed intent: {json.dumps(run.intent)})"}]
+    user = f"{run.question_sent}\n\n(parsed intent: {json.dumps(run.intent)})"
+
+    # Tool loop (small model).
+    messages = [{"role": "system", "content": LOOP_SYSTEM}, {"role": "user", "content": user}]
     for _ in range(max_steps):
-        r = llm.complete("answer", messages, tools=TOOL_SCHEMAS, run_id=run.run_id)
+        r = llm.complete("loop", messages, tools=TOOL_SCHEMAS, max_tokens=800, run_id=run.run_id)
         msg = r.message
         messages.append({k: v for k, v in msg.items() if k in ("role", "content", "tool_calls")})
         calls = msg.get("tool_calls") or []
         if not calls:
-            run.answer = msg.get("content") or ""
             break
         for c in calls:
             args = json.loads(c["function"].get("arguments") or "{}")
@@ -85,16 +159,21 @@ def answer(question: str, max_steps: int = 8) -> AgentRun:
             run.tool_outputs.append(out)
             messages.append({"role": "tool", "tool_call_id": c["id"], "content": privacy.for_llm(out)})
 
+    # Final answer (large model): question + trimmed tool evidence -> structured claims (JSON schema).
+    evidence = "\n".join(f"{tc['name']}({json.dumps(tc['args'])}) -> {privacy.for_llm(o)}"
+                         for tc, o in zip(run.tool_calls, run.tool_outputs))
+    r = llm.complete("answer", [{"role": "system", "content": ANSWER_SYSTEM},
+                                {"role": "user", "content": f"{user}\n\nTool results:\n{evidence or '(none)'}"}],
+                     response_format=CLAIMS_FORMAT, max_tokens=2000, run_id=run.run_id)
+    try:
+        text = (r.message.get("content") or "").strip().removeprefix("```json").removesuffix("```").strip()
+        claims = json.loads(text).get("claims") or []
+    except (json.JSONDecodeError, AttributeError):
+        claims = []  # unparseable answer: nothing is shown
     known = grounding.known_ids_from(run.tool_outputs)
-    issues = grounding.check(run.answer, known)
-    if issues:  # one repair round
-        messages.append({"role": "user", "content": "Your answer failed the citation check:\n"
-                         + "\n".join(f"- {i.detail}: {i.sentence}" for i in issues)
-                         + "\nRewrite it, citing only ids returned by tools; drop any claim you cannot cite."})
-        r = llm.complete("answer", messages, run_id=run.run_id)
-        run.answer = r.message.get("content") or ""
-        issues = grounding.check(run.answer, known)
-    run.grounding_issues = [i.__dict__ for i in issues]
+    run.claims, run.unsupported, run.stripped_ids = validate_claims(claims, known)
+    run.answer = render(run.claims)
+    run.grounding_issues = [i.__dict__ for i in grounding.check(run.answer, known)]  # second line
     run.usage = llm.usage_summary(run.run_id)
     return run
 

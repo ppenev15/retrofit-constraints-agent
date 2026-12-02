@@ -22,9 +22,13 @@ class Recorder:
         self.requests: list[dict] = []
         self.uprns = uprns
 
-    def chat(self, model, messages, tools, temperature, max_tokens):
+    def chat(self, model, messages, tools, temperature, max_tokens, **kw):
         self.requests.append({"model": model, "messages": json.loads(json.dumps(messages)), "tools": tools})
-        if model == llm.MODELS["extract"]:
+        if kw.get("response_format"):
+            u = self.uprns[0]
+            claims = {"claims": [{"section": "verdict", "text": f"Checked UPRN {u}.", "ids": [f"UPRN:{u}"]}]}
+            msg = {"role": "assistant", "content": json.dumps(claims)}
+        elif not tools:
             msg = {"role": "assistant", "content": '{"uprn": null, "street": null, "measures": []}'}
         elif not any(m["role"] == "tool" for m in messages):
             calls = [{"id": f"c{i}", "type": "function",
@@ -35,7 +39,7 @@ class Recorder:
                                                                      "Canal Street")])]
             msg = {"role": "assistant", "content": None, "tool_calls": calls}
         else:
-            msg = {"role": "assistant", "content": f"Checked UPRN {self.uprns[0]} [UPRN:{self.uprns[0]}]."}
+            msg = {"role": "assistant", "content": "DONE"}
         return {"choices": [{"message": msg}], "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0}}
 
 
