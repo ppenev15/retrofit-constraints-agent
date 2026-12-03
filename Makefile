@@ -1,6 +1,6 @@
 # Container: retrofit-db on 127.0.0.1:5433 (never planning-db / 5432).
 PY := uv run python
-.PHONY: up down proj-grid bench-panel download extract fetch load data test tools demo eval eval-labels eval-import bench aggregates listed-report web
+.PHONY: up down proj-grid bench-panel boundary-report download extract fetch load data test tools demo eval eval-labels eval-import bench aggregates listed-report web
 
 up:          ## build (adds the OSTN15 grid) and start PostGIS (needs docker group or sudo)
 	docker compose up -d --build --wait
@@ -25,6 +25,7 @@ extract:     ## clip OS data to the study bbox
 
 fetch:       ## constraint layers + EPC certificates (EPC needs EPC_BEARER_TOKEN in .env)
 	$(PY) scripts/fetch_constraints.py
+	$(PY) scripts/fetch_flood_display.py
 	$(PY) scripts/fetch_epc.py
 
 load:        ## (re)build schema src and load everything into PostGIS
@@ -55,6 +56,9 @@ eval-labels: ## write data/eval/labelling.csv for labelling (FORCE=1 to overwrit
 
 eval-import: ## read the labelled CSV back into the eval files (validates; all-or-nothing)
 	$(PY) scripts/labelling.py import
+
+boundary-report: ## homes on a constraint boundary (RULE:NEAR-BOUNDARY), before/after, UPRNs only
+	RETROFIT_ALLOW_LLM=0 $(PY) scripts/boundary_report.py
 
 bench-panel: ## web panel latency per home (/api/home, no LLM)
 	RETROFIT_ALLOW_LLM=0 $(PY) scripts/bench_panel.py

@@ -1,20 +1,25 @@
 // Retrofit constraints map. Plain JS, no build step. All data text goes in via textContent.
 "use strict";
 
+// Okabe-Ito based. Every pair of fills is at least ΔE 26 apart in normal vision and 16 under simulated
+// deuteranopia, protanopia and tritanopia (see README "Map styling"). "Mixed" is not a fill colour:
+// it is a grey hatch with a grey outline (MIXED_HATCH).
 const VERDICTS = {
-  good: ["#2e8b57", "Good"],
-  possible: ["#d9a400", "Possible"],
-  needs_planning_permission: ["#e8730c", "Needs planning permission"],
-  constrained: ["#c62828", "Constrained (listed / Article 4)"],
-  already_installed: ["#3f6fb5", "Already installed"],
-  already_insulated: ["#3f6fb5", "Already insulated"],
-  no_own_roof: ["#8d8d8d", "No roof of its own"],
-  poor: ["#a58bc6", "Poor (small roof)"],
-  unknown: ["#cfcfcf", "Unknown"],
-  mixed: ["#7b3fa0", "Mixed (homes differ)"],
+  good: ["#009E73", "Good"],
+  possible: ["#F0E442", "Possible"],
+  needs_planning_permission: ["#E69F00", "Needs planning permission"],
+  constrained: ["#B71C1C", "Constrained (listed / Article 4)"],
+  already_installed: ["#0072B2", "Already installed"],
+  already_insulated: ["#0072B2", "Already insulated"],
+  no_own_roof: ["#CC79A7", "No roof of its own"],
+  poor: ["#56B4E9", "Poor (small roof)"],
+  unknown: ["#3a3a3a", "Unknown"],
+  mixed: ["#6b6b6b", "Mixed (homes differ)"],
 };
 const MEASURE_NAMES = { solar_pv: "Solar PV", heat_pump: "Heat pump", wall_insulation: "Wall insulation" };
-const NO_HOMES = "#e4e1da";
+const NO_HOMES = "#efece5";
+const MIXED_HATCH = "repeating-linear-gradient(45deg, #6b6b6b 0 1.5px, #fff 1.5px 5px)";
+const BOUNDARY = "#5b2a86";   // dashed outline: a home here is on a constraint boundary (check)
 
 // Listed buildings: a black diamond, so they never read as a verdict colour (red = constrained).
 const LISTED_COLOUR = "#1f2328";
@@ -29,7 +34,7 @@ const LAYER_DEFS = [
 ];
 const SUBLAYERS = {
   study_area: ["sa-line"], flood_zones: ["fz2-fill", "fz3-fill"], conservation_areas: ["ca-fill", "ca-line"], article4_areas: ["a4-line"],
-  buildings: ["bld-fill", "bld-line"], listed_buildings: ["lb-icon"], uprn_points: ["up-other", "up-home"],
+  buildings: ["bld-fill", "bld-mixed", "bld-line", "bld-bnd-casing", "bld-bnd"], listed_buildings: ["lb-icon"], uprn_points: ["up-other", "up-home"],
 };
 
 const state = { cfg: null, measure: "solar_pv", verdicts: null, data: {}, citations: {}, home: null, cooldown: null };
@@ -73,7 +78,9 @@ function baseStyle(cfg) {
       // OS OpenData zooms only (7-16). maxzoom 16: above it MapLibre enlarges the zoom-16 tiles
       // (overzoom) and never asks for a premium zoom 17-20 tile. Tiles come through our proxy (no key here).
       sources[b] = { type: "raster", tiles: [`${location.origin}/tiles/os/${b.slice(3)}/{z}/{x}/{y}.png`],
-                     tileSize: 256, minzoom: cfg.os.min_zoom, maxzoom: cfg.os.max_zoom, attribution: cfg.os.statement };
+                     tileSize: 256, minzoom: cfg.os.min_zoom, maxzoom: cfg.os.max_zoom,
+                     attribution: `${cfg.os.statement} | <a href="${cfg.os.terms_url}" target="_blank" rel="noopener noreferrer">OS terms</a>` +
+                                  ` | <a href="${cfg.os.error_url}" target="_blank" rel="noopener noreferrer">Report an error</a>` };
     }
     layers.push({ id: `base-${b}`, type: "raster", source: b,
                   layout: { visibility: b === cfg.basemaps[0] ? "visible" : "none" } });
@@ -99,13 +106,26 @@ function diamondIcon(size = 26) {
   return g.getImageData(0, 0, size, size);
 }
 
+function hatchPattern(size = 12) {
+  // "Mixed (homes differ)": grey diagonal hatch on white, drawn at 2x; tiles seamlessly.
+  const c = document.createElement("canvas");
+  c.width = c.height = size;
+  const g = c.getContext("2d");
+  g.fillStyle = "#fff"; g.fillRect(0, 0, size, size);
+  g.strokeStyle = "#6b6b6b"; g.lineWidth = 2;
+  for (const o of [-size, 0, size]) { g.beginPath(); g.moveTo(o, size); g.lineTo(o + size, 0); g.stroke(); }
+  return g.getImageData(0, 0, size, size);
+}
+
 function addLayers() {
   const add = (id, data) => map.addSource(id, { type: "geojson", data, promoteId: "cite" });
   for (const d of LAYER_DEFS) add(d.id, state.data[d.id]);
   add("hl", { type: "FeatureCollection", features: [] });
   map.addImage("listed-diamond", diamondIcon(), { pixelRatio: 2 });
+  map.addImage("mixed-hatch", hatchPattern(), { pixelRatio: 2 });
 
-  // Flood shapes are dissolved per zone and clipped to the study area + 200 m (src.flood_zone_display).
+  // Flood shapes: dissolved per zone and clipped to a box (study bbox + 2 km) that is also the pan limit,
+  // so the cut never shows; every edge inside it is the EA data's own (src.flood_zone_display).
   map.addLayer({ id: "fz2-fill", type: "fill", source: "flood_zones", filter: ["==", ["get", "zone"], "FZ2"],
     paint: { "fill-color": "#9fc5e8", "fill-opacity": 0.35, "fill-antialias": false } });
   map.addLayer({ id: "fz3-fill", type: "fill", source: "flood_zones", filter: ["==", ["get", "zone"], "FZ3"],
@@ -116,14 +136,24 @@ function addLayers() {
     paint: { "line-color": "#2e7d32", "line-width": 2.2 } });
   map.addLayer({ id: "a4-line", type: "line", source: "article4_areas",
     paint: { "line-color": "#ad1457", "line-width": 1.6, "line-dasharray": [3, 2] } });
-  map.addLayer({ id: "bld-fill", type: "fill", source: "buildings",
+  map.addLayer({ id: "bld-fill", type: "fill", source: "buildings", filter: ["!=", ["get", "v"], "mixed"],
     paint: { "fill-color": NO_HOMES, "fill-opacity": 0.85 } });
+  map.addLayer({ id: "bld-mixed", type: "fill", source: "buildings", filter: ["==", ["get", "v"], "mixed"],
+    paint: { "fill-pattern": "mixed-hatch", "fill-opacity": 0.9 } });
   map.addLayer({ id: "bld-line", type: "line", source: "buildings",
-    paint: { "line-color": "#6b6b6b", "line-width": 0.5 } });
+    paint: { "line-color": ["case", ["==", ["get", "v"], "mixed"], "#4a4a4a", "#6b6b6b"],
+             "line-width": ["case", ["==", ["get", "v"], "mixed"], 1.2, 0.5] } });
+  // A home in this building is within NEAR_BOUNDARY_M of a constraint edge: "on the boundary - check".
+  map.addLayer({ id: "bld-bnd-casing", type: "line", source: "buildings", filter: ["==", ["get", "bnd"], true],
+    paint: { "line-color": "#fff", "line-width": 6 } });
+  map.addLayer({ id: "bld-bnd", type: "line", source: "buildings", filter: ["==", ["get", "bnd"], true],
+    paint: { "line-color": BOUNDARY, "line-width": 3.5, "line-dasharray": [1.2, 0.8] } });
   map.addLayer({ id: "up-other", type: "circle", source: "uprn_points", filter: ["!", ["get", "home"]],
     paint: { "circle-radius": 1.8, "circle-color": "#777", "circle-opacity": 0.6 } });
   map.addLayer({ id: "up-home", type: "circle", source: "uprn_points", filter: ["get", "home"],
-    paint: { "circle-radius": 4, "circle-color": "#555", "circle-stroke-color": "#fff", "circle-stroke-width": 1 } });
+    paint: { "circle-radius": 4, "circle-color": "#555",
+             "circle-stroke-color": ["case", ["==", ["get", "bnd"], true], BOUNDARY, "#fff"],
+             "circle-stroke-width": ["case", ["==", ["get", "bnd"], true], 2.5, 1] } });
   map.addLayer({ id: "sa-line", type: "line", source: "study_area",
     paint: { "line-color": "#0b5cad", "line-width": 2.5, "line-dasharray": [2, 1.5], "line-opacity": 0.9 } });
   map.addLayer({ id: "lb-icon", type: "symbol", source: "listed_buildings",
@@ -152,6 +182,9 @@ function applyVerdicts() {
     f.properties.counts = v ? JSON.stringify(v.counts) : null;
   }
   for (const f of up.features) f.properties.v = state.verdicts.homes[m][f.properties.uprn] || null;
+  const bb = state.verdicts.boundary_buildings || {}, bh = state.verdicts.boundary || {};
+  for (const f of bld.features) f.properties.bnd = !!bb[f.properties.id];
+  for (const f of up.features) f.properties.bnd = !!bh[f.properties.uprn];
   map.getSource("buildings").setData(bld);
   map.getSource("uprn_points").setData(up);
   map.setPaintProperty("bld-fill", "fill-color", ["case", ["==", ["get", "homes"], 0], NO_HOMES, verdictColour("v")]);
@@ -169,10 +202,14 @@ function renderLegend() {
   for (const b of Object.values(state.verdicts.buildings[state.measure])) bcounts[b.verdict] = (bcounts[b.verdict] || 0) + 1;
   const keys = Object.keys(VERDICTS).filter((k) => counts[k] || bcounts[k]);
   for (const k of keys) {
-    ul.append(el("li", {}, el("span", { class: "sw", style: `background:${VERDICTS[k][0]}` }), VERDICTS[k][1],
+    const sw = k === "mixed" ? `background:${MIXED_HATCH};border-color:#6b6b6b` : `background:${VERDICTS[k][0]}`;
+    ul.append(el("li", {}, el("span", { class: "sw", style: sw }), VERDICTS[k][1],
       el("span", { class: "n", title: "homes" }, counts[k] ? `${counts[k]} homes` : `${bcounts[k]} bldgs`)));
   }
   ul.append(el("li", {}, el("span", { class: "sw", style: `background:${NO_HOMES}` }), "No home with an EPC"));
+  const nb = Object.keys(state.verdicts.boundary || {}).length;
+  if (nb) ul.append(el("li", { title: "RULE:NEAR-BOUNDARY" }, el("span", { class: "sw bnd", style: `border-color:${BOUNDARY}` }),
+    `On a constraint boundary – check (within ${state.verdicts.near_boundary_m} m)`, el("span", { class: "n" }, `${nb} homes`)));
   $("#verdict-status").textContent = `${MEASURE_NAMES[state.measure]} verdicts from the tools (no LLM). ` +
     "A building with homes that differ is shown as mixed.";
 }
@@ -298,8 +335,16 @@ async function loadHome(uprn, fly = false) {
     const ids = c.records ? c.records.map((r) => r.id) : (c.checked ? [c.checked] : []);
     const txt = c.status === "applies"
       ? (key === "flood_zone" ? `Zone ${String(c.zone).replace("FZ", "")}` : c.records.map((r) => r.name).join("; "))
-      : "none found";
-    return el("li", {}, el("strong", {}, `${name}: `), txt, " ", chips(ids));
+      : c.status === "near_boundary" ? null : "none found";
+    // RULE:NEAR-BOUNDARY: never a clean in/out within NEAR_BOUNDARY_M of an edge
+    const near = c.status !== "near_boundary" && !c.near_boundary ? null
+      : key === "flood_zone"
+        ? [el("span", { class: "bnd-tag" }, "on the boundary – check"),
+           ` Flood Zone ${c.edge.slice(-1)} edge ${c.distance_m} m away (${c.side} it in the data; zone ${c.zone}) `,
+           chips([...c.near_boundary.map((r) => r.id), "RULE:NEAR-BOUNDARY"])]
+        : c.near_boundary.map((r) => [el("span", { class: "bnd-tag" }, "on the boundary – check"),
+           ` ${r.name}: edge ${r.distance_m} m away (${r.side} it in the data) `, chips([r.id, "RULE:NEAR-BOUNDARY"]), " "]);
+    return el("li", {}, el("strong", {}, `${name}: `), txt, txt ? " " : null, chips(ids), near ? [" ", near] : null);
   });
   if (k.listed_buildings_nearby) {
     rows.push(el("li", {}, el("strong", {}, "Listed nearby: "),
@@ -307,7 +352,9 @@ async function loadHome(uprn, fly = false) {
   }
 
   const cards = Object.entries(h.assessments).map(([m, a]) => el("div", { class: "card" },
-    el("h4", {}, MEASURE_NAMES[m], badge(a.result.suitability)),
+    el("h4", {}, MEASURE_NAMES[m], badge(a.result.suitability),
+      (a.result.boundary_check || []).length ? el("span", { class: "bnd-tag", title: "Assumes the designation may apply (RULE:NEAR-BOUNDARY)" },
+        `boundary – check: ${a.result.boundary_check.map((x) => CONSTRAINT_NAMES[x].toLowerCase()).join(", ")}`) : null),
     a.result.estimated_kwp ? el("div", { class: "note" }, `~${a.result.estimated_kwp} kWp, ${a.result.annual_kwh_east ?? "?"}–${a.result.annual_kwh_south ?? "?"} kWh/yr`) : null,
     a.result.options ? el("div", { class: "note" }, `Options: ${a.result.options.join("; ")}`) : null,
     factList(a.facts)));
@@ -412,7 +459,11 @@ function buildControls() {
   const names = { osm: "OpenStreetMap", "os-light": "OS Light", "os-road": "OS Road" };
   for (const b of state.cfg.basemaps) {
     bm.append(el("label", {}, el("input", { type: "radio", name: "basemap", value: b, checked: b === state.cfg.basemaps[0],
-      onchange: () => { for (const x of state.cfg.basemaps) map.setLayoutProperty(`base-${x}`, "visibility", x === b ? "visible" : "none"); } }), names[b]));
+      onchange: () => {
+        for (const x of state.cfg.basemaps) map.setLayoutProperty(`base-${x}`, "visibility", x === b ? "visible" : "none");
+        const logo = document.getElementById("os-logo");
+        if (logo) logo.hidden = !b.startsWith("os-");
+      } }), names[b]));
   }
   if (state.cfg.synthetic_epc) {
     $("#q").placeholder = "UPRN (address search off in demo mode)";
@@ -456,14 +507,16 @@ async function openSources() {
   d.showModal();
 }
 
-function popupFor(f) {
+function popupFor(f, lngLat) {
   const p = f.properties;
   if (f.layer.id === "sa-line") return el("div", {}, el("strong", {}, "Study area"), el("div", {}, p.name));
   if (p.zone) {
-    const ids = String(p.records || "").split(",").filter(Boolean).map((i) => `FZ:${i}`);
-    return el("div", {}, el("strong", {}, p.zone === "FZ3" ? "Flood Zone 3" : "Flood Zone 2 (includes Zone 3)"),
-      el("div", { class: "note" }, `Dissolved from ${ids.length} EA record(s), clipped to the study area + 200 m:`),
-      el("div", {}, chips(ids)));
+    const recs = el("div", { class: "note" }, "Looking up the EA records here…");
+    api(`/api/flood_records?lon=${lngLat.lng}&lat=${lngLat.lat}`).then((r) => recs.replaceChildren(
+      r.records.length ? ["EA record(s) at this point: ", chips(r.records.map((x) => x.id))]
+                       : "Outside the records the tools use (display only, from the wider EA extract)."))
+      .catch((e) => recs.replaceChildren(el("span", { class: "err" }, e.message)));
+    return el("div", {}, el("strong", {}, p.zone === "FZ3" ? "Flood Zone 3" : "Flood Zone 2 (includes Zone 3)"), recs);
   }
   const lines = [el("strong", {}, p.name || p.cite)];
   if (p.grade) lines.push(el("div", {}, `Grade ${p.grade}`));
@@ -476,9 +529,15 @@ function popupFor(f) {
 async function main() {
   state.cfg = await api("/api/config");
   map = new maplibregl.Map({ container: "map", style: baseStyle(state.cfg), bounds: state.cfg.bounds,
-                             fitBoundsOptions: { padding: 20 },
-                             maxBounds: [[-1.32, 51.73], [-1.22, 51.78]] });
+                             fitBoundsOptions: { padding: 20 }, hash: "view",   // #view=zoom/lat/lon
+                             maxBounds: state.cfg.max_bounds });   // = flood clip box: its cut is never on screen
   map.addControl(new maplibregl.NavigationControl({ showCompass: false }));
+  if (state.cfg.os) {
+    // OS branding (docs.os.uk "OS API branding"): full-colour logo, fixed size, bottom-left inside the
+    // map, shown while an OS basemap is visible. Statement + terms/error links are in the attribution.
+    map.addControl({ onAdd: () => el("div", { class: "maplibregl-ctrl os-logo", id: "os-logo" },
+      el("img", { src: state.cfg.os.logo, width: "90", height: "24", alt: "Ordnance Survey" })), onRemove() {} }, "bottom-left");
+  }
   map.addControl(new maplibregl.ScaleControl({ unit: "metric" }));
   if (state.cfg.synthetic_epc) {
     // On the map itself, so every screenshot or video frame carries it.
@@ -494,14 +553,14 @@ async function main() {
   addLayers();
   pollVerdicts();
 
-  const clickable = ["up-home", "lb-icon", "bld-fill", "a4-line", "fz3-fill", "fz2-fill", "sa-line", "ca-fill"];
+  const clickable = ["up-home", "lb-icon", "bld-fill", "bld-mixed", "a4-line", "fz3-fill", "fz2-fill", "sa-line", "ca-fill"];
   map.on("click", (e) => {
     const f = map.queryRenderedFeatures(e.point, { layers: clickable.filter((l) => map.getLayoutProperty(l, "visibility") !== "none") })[0];
     if (!f) return;
     if (f.layer.id === "up-home") return loadHome(+f.properties.uprn);
-    if (f.layer.id === "bld-fill") return f.properties.homes > 0 ? loadBuilding(f.properties.id)
+    if (f.layer.id === "bld-fill" || f.layer.id === "bld-mixed") return f.properties.homes > 0 ? loadBuilding(f.properties.id)
       : new maplibregl.Popup().setLngLat(e.lngLat).setDOMContent(el("div", {}, "No home with an EPC. ", chips([f.properties.cite]))).addTo(map);
-    new maplibregl.Popup().setLngLat(e.lngLat).setDOMContent(popupFor(f)).addTo(map);
+    new maplibregl.Popup().setLngLat(e.lngLat).setDOMContent(popupFor(f, e.lngLat)).addTo(map);
   });
   for (const l of clickable) {
     map.on("mouseenter", l, () => { map.getCanvas().style.cursor = "pointer"; });

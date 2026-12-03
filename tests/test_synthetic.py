@@ -28,18 +28,31 @@ LISTED_WALTON = 100120841598     # in NHLE 1047101
 
 # --------------------------------------------------------------------------- generator (no DB)
 
-def test_epc_row_is_deterministic_per_uprn_and_reads_nothing(monkeypatch):
+def test_draw_and_allocate_are_pure_and_deterministic(monkeypatch):
     def no_db(*a, **k):
-        raise AssertionError("synthetic.epc_row must not touch the database")
+        raise AssertionError("synthetic.draw / allocate must not touch the database")
     monkeypatch.setattr(psycopg, "connect", no_db)
-    a, b = synthetic.epc_row(100000000001), synthetic.epc_row(100000000001)
+    a, b = synthetic.draw(100000000001, None), synthetic.draw(100000000001, None)
     assert a == b and a["certificate_number"] == "SYNTH-100000000001"
-    rows = [synthetic.epc_row(100000000000 + i) for i in range(300)]
+    rows = [synthetic.draw(100000000000 + i, None) for i in range(300)]
     for col in ("dwelling_type", "walls", "roof", "main_heating", "band"):
         assert len({r[col] for r in rows}) >= 3, col
     for r in rows:
         assert set(r) >= {"band", "rating", "dwelling_type", "floor_area_m2", "walls", "roof", "main_heating"}
         assert r["band"] == synthetic._band(r["rating"])
+    # synthetic street: 7 Example Street-style fixture, no real data
+    agg = [{"street": "EXAMPLE STREET", "homes_with_epc": "40", "band_a_to_c": "12", "band_d": "20",
+            "band_e_to_g": "8", "mean_sap_rating": "63", "solid_wall_uninsulated": "25", "cavity_unfilled": "<5",
+            "mains_gas_heating": "30", "heat_pump": "0", "flats": "10"}]
+    homes = [(900000000000 + i, "EXAMPLE STREET") for i in range(40)]
+    x, y = synthetic.allocate(homes, agg), synthetic.allocate(list(reversed(homes)), agg)
+    assert x == y                                        # order-independent, deterministic per UPRN
+    cats = Counter(v["walls"] for v in x.values())
+    assert cats["solid_uninsulated"] == 25 and 1 <= cats["cavity_unfilled"] <= 4      # "<5" stays "<5"
+    assert Counter(v["band"] for v in x.values()) == {"ac": 12, "d": 20, "eg": 8}
+    assert sum(v["heating"] == "heat_pump" for v in x.values()) == 0
+    assert abs(sum(v["rating"] for v in x.values()) / 40 - 63) < 0.5
+    assert synthetic.allocate(homes[:39], agg) == {}     # count mismatch: no false match, free draw instead
 
 
 def test_enabled_only_by_exact_flag(monkeypatch):
@@ -107,6 +120,36 @@ def synth(monkeypatch, tmp_path):
         kw.setdefault("os_api_key", "")
         return TestClient(web.create_app(web.Settings(**kw)), base_url=BASE)
     return make
+
+
+def street_aggregates(rows):
+    """Same rules as scripts/epc_aggregates.py, applied to synthetic rows."""
+    def w(r): return r["walls"].lower()
+    def h(r): return r["main_heating"].lower()
+    got = {"homes_with_epc": len(rows), "band_a_to_c": sum(r["band"] in "ABC" for r in rows),
+           "band_d": sum(r["band"] == "D" for r in rows), "band_e_to_g": sum(r["band"] in "EFG" for r in rows),
+           "solid_wall_uninsulated": sum("solid" in w(r) and ("no insulation" in w(r) or "as built" in w(r)) for r in rows),
+           "cavity_unfilled": sum("cavity" in w(r) and "no insulation" in w(r) for r in rows),
+           "mains_gas_heating": sum("mains gas" in h(r) for r in rows),
+           "heat_pump": sum("heat pump" in h(r) for r in rows),
+           "flats": sum(("flat" in r["dwelling_type"].lower()) or ("maisonette" in r["dwelling_type"].lower())
+                        for r in rows)}
+    shown = {k: str(v) if v >= 5 or v == 0 else "<5" for k, v in got.items()}
+    return shown, sum(r["rating"] for r in rows) / len(rows)
+
+
+@needs_db
+def test_synthetic_streets_match_the_published_aggregates():
+    """Every street: the same counts as reports/epc_aggregates.csv, "<5" cells still "<5", mean SAP within 1."""
+    with psycopg.connect(DATABASE_URL) as c:
+        homes = c.execute("SELECT uprn, street FROM src.home").fetchall()
+    published = synthetic.read_aggregates()
+    assert published
+    for row in published:
+        rows = [synthetic.epc_row(u) for u, st in homes if st == row["street"]]
+        shown, mean = street_aggregates(rows)
+        assert shown == {k: row[k] for k in shown}, row["street"]
+        assert abs(mean - float(row["mean_sap_rating"])) <= 1, row["street"]
 
 
 @needs_db

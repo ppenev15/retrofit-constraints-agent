@@ -65,9 +65,11 @@ def nhle(client: httpx.Client, layer: int) -> dict:
     return d
 
 
-def ea_flood(client: httpx.Client) -> dict:
+def ea_flood(client: httpx.Client, bbox: tuple[float, float, float, float] | None = None) -> dict:
+    """EA Flood Zones 2/3 intersecting bbox (WGS84 lon/lat; default: the study bbox)."""
     feats = []
-    url, params = EA_FZ, {"f": "json", "bbox": f"{minlon},{minlat},{maxlon},{maxlat}", "limit": 500}
+    b = bbox or (minlon, minlat, maxlon, maxlat)
+    url, params = EA_FZ, {"f": "json", "bbox": ",".join(map(str, b)), "limit": 500}
     while url:
         r = client.get(url, params=params)
         r.raise_for_status()

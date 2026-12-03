@@ -102,6 +102,13 @@ def load(cur: psycopg.Cursor) -> dict[str, int]:
         cur.execute(f"INSERT INTO src.flood_zone VALUES (%s,%s,%s,%s,{G4326})",
                     (f["id"], p["flood_zone"], p.get("flood_source"), p.get("origin"), json.dumps(f["geometry"])))
     n["flood_zone"] = len(fc("flood_zone"))
+    # display-only wide extract (web map); falls back to the study-bbox records if not fetched
+    wide = fc("flood_zone_wide") if (EXTRACT / "flood_zone_wide.geojson").exists() else fc("flood_zone")
+    for f in wide:
+        p = f["properties"]
+        cur.execute(f"INSERT INTO src.flood_zone_wide VALUES (%s,%s,%s,%s,{G4326})",
+                    (f["id"], p["flood_zone"], p.get("flood_source"), p.get("origin"), json.dumps(f["geometry"])))
+    n["flood_zone_wide"] = len(wide)
 
     # --- EPC (local only)
     ne = 0
@@ -128,7 +135,8 @@ def load(cur: psycopg.Cursor) -> dict[str, int]:
     # --- precomputed homes (materialised view; read about 10 times per web panel)
     cur.execute("REFRESH MATERIALIZED VIEW src.home")
     cur.execute("ANALYZE src.home")
-    cur.execute("REFRESH MATERIALIZED VIEW src.study_area")          # web map display layers
+    cur.execute("REFRESH MATERIALIZED VIEW src.flood_extent")       # near-boundary rule (tools)
+    cur.execute("REFRESH MATERIALIZED VIEW src.study_area")         # web map display layers
     cur.execute("REFRESH MATERIALIZED VIEW src.flood_zone_display")
 
     # --- listed building -> home matches

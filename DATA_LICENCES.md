@@ -16,6 +16,7 @@ fetch. Confirm those by hand before publishing.
 | planning.data.gov.uk `conservation-area` | conservation area status | OGL v3.0 | Verified (dataset page) |
 | planning.data.gov.uk `article-4-direction-area` + `permitted-development-right` | Article 4 areas and rights removed | OGL v3.0 | Verified (dataset page) |
 | Historic England NHLE (listed building points/polygons, ArcGIS service) | listed building status | OGL (service metadata) | Verified (service copyrightText); terms page returned HTTP 403 |
+| Environment Agency Flood Map for Planning, wider extract (study bbox + 2.5 km, `flood_zone_wide`) | web map display only (the tools do not read it) | as the row below | as the row below |
 | Environment Agency Flood Map for Planning (Rivers and Sea), Flood Zones 2 and 3 | flood zone | Free reuse per WFS access constraints; dataset licence page not readable | **Not verified** (expected OGL v3.0) |
 | PVGIS v5.3 PVcalc (EU JRC), called at runtime | PV yield estimates | Commission reuse policy | **Not verified** |
 | OpenStreetMap raster tiles (web map basemap, loaded by the browser) | basemap | ODbL; tile usage policy applies | Not verified in this build |
@@ -82,8 +83,24 @@ requires keeping the notice if the image or the file is redistributed.
   attribution with the current year:
   > Contains OS data © Crown copyright and database rights YYYY
 
-  docs.os.uk "OS API branding" also asks for the OS logo and links to OS terms and error reporting
-  inside the map. These are **not added yet**.
+- Branding (source: https://docs.os.uk/os-apis/core-concepts/os-api-branding, read 2026-12-03). The page
+  says: "Our logo should be positioned in the embedded map window", "Our copyright statement, terms
+  and conditions and error reporting link should be positioned within the embedded map", "The logo
+  should remain the same size at all times", and "Our full colour logo is the preferred application
+  option on a digital map". The map shows:
+  - the full-colour logo, `img/os-logo-maps.svg` from https://github.com/OrdnanceSurvey/os-api-branding
+    (repository licence: OGL v3.0, per its README), vendored as `web/static/os/os-logo-maps.svg`. It is
+    90×24 px, fixed size, bottom-left inside the map with an 8 px clear zone, and shown while an OS
+    basemap is on. Checked inert: only `svg`/`g`/`path` elements, no script, no links;
+  - the statement, followed by "OS terms" and "Report an error" links, in the in-map attribution.
+- **Link targets to confirm**: OS's branding page and repo name the two links but give no URLs; the
+  example images show only the logo and statement. The map uses OS's own pages that fit:
+  - *OS terms* → https://osdatahub.os.uk/support/legal/api-terms ("OS API Service Terms", linked from
+    https://docs.os.uk/os-apis/core-concepts/authentication);
+  - *Report an error* → https://www.ordnancesurvey.co.uk/contact-us (the support contact linked from
+    the branding page).
+
+  Both are set in `web/app.py` (`OS_TERMS_URL`, `OS_ERROR_URL`).
 - **Not verified**: the OS Data Hub plans page and the OS API Service Terms
   (https://osdatahub.os.uk/support/legal/api-terms) did not render for automated fetch. Check how the
   OpenData plan handles premium requests and any caching terms by hand. Tiles are only cached by the

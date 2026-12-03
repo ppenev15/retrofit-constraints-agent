@@ -155,27 +155,42 @@ FROM (SELECT h.*,
 GROUP BY area, name
 WITH NO DATA;
 
--- Flood zones for display: dissolved (no seams between EA polygons) and clipped to the study area
--- + 200 m. 'FZ2' is the Zone 2 extent, which includes Zone 3; 'FZ3' is drawn on top. Parts under
--- 5 m2 are union artefacts and are dropped. `records` lists the EA features merged into each shape.
--- The tools never read this: constraints come from src.flood_zone.
+-- EA flood zones for the web map only (study bbox + 2.5 km, scripts/fetch_flood_display.py).
+-- The tools never read this table.
+CREATE TABLE src.flood_zone_wide (LIKE src.flood_zone INCLUDING ALL);
+
+-- Flood zone extents used by the tools' near-boundary rule: the EA records dissolved per zone (EA
+-- serves them as tiles, so a record edge can be an internal tile seam; the dissolved edge is the real
+-- zone edge). 'FZ2' = the Zone 2 extent, which includes Zone 3; 'FZ3' = the Zone 3 extent.
+CREATE MATERIALIZED VIEW src.flood_extent AS
+SELECT z.zone, array_agg(f.id ORDER BY f.id) AS records,
+       ST_Multi(ST_UnaryUnion(ST_Collect(ST_MakeValid(f.geom)), 0.01))::geometry(MultiPolygon, 27700) AS geom
+FROM src.flood_zone f,
+     LATERAL (SELECT 'FZ2' AS zone UNION ALL SELECT 'FZ3' WHERE f.flood_zone = 'FZ3') z
+GROUP BY z.zone
+WITH NO DATA;
+
+-- Flood zones for the map: the wide extract dissolved per zone (no seams) and clipped to the study bbox
+-- + 2 km, which is also the map's pan limit (maxBounds), so no cut edge can be on screen. Inside the box
+-- every edge is the data's own. Parts under 5 m2 are union artefacts. `records` lists the src.flood_zone
+-- records (the ones the tools cite) inside each shape. Box: config.FLOOD_DISPLAY_CLIP_M.
 CREATE MATERIALIZED VIEW src.flood_zone_display AS
-WITH clip AS (SELECT ST_Buffer(ST_Union(geom), 200) AS g FROM src.study_area),
+WITH box AS (SELECT ST_MakeEnvelope(449800 - 2000, 205600 - 2000, 451100 + 2000, 207400 + 2000, 27700) AS g),
+src_rows AS (SELECT * FROM src.flood_zone_wide UNION SELECT * FROM src.flood_zone),
 zones AS (
-  SELECT z.zone, f.id, f.geom
-  FROM src.flood_zone f, clip,
-       LATERAL (SELECT 'FZ2' AS zone UNION ALL SELECT 'FZ3' WHERE f.flood_zone = 'FZ3') z
-  WHERE ST_Intersects(f.geom, clip.g)
+  SELECT z.zone, f.geom
+  FROM src_rows f, LATERAL (SELECT 'FZ2' AS zone UNION ALL SELECT 'FZ3' WHERE f.flood_zone = 'FZ3') z
 ),
 merged AS (
-  SELECT zone, array_agg(id ORDER BY id) AS records,
-         ST_Intersection(ST_UnaryUnion(ST_Collect(ST_MakeValid(geom)), 0.01), (SELECT g FROM clip)) AS g
+  SELECT zone, ST_Intersection(ST_UnaryUnion(ST_Collect(ST_MakeValid(geom)), 0.01), (SELECT g FROM box)) AS g
   FROM zones GROUP BY zone
 )
-SELECT zone, records,
+SELECT m.zone,
+       (SELECT array_agg(f.id ORDER BY f.id) FROM src.flood_zone f
+        WHERE (m.zone = 'FZ2' OR f.flood_zone = 'FZ3')) AS records,
        ST_Multi(ST_Collect(d.geom) FILTER (WHERE ST_Area(d.geom) >= 5))::geometry(MultiPolygon, 27700) AS geom
-FROM merged, LATERAL ST_Dump(g) d
-GROUP BY zone, records
+FROM merged m, LATERAL ST_Dump(m.g) d
+GROUP BY m.zone
 WITH NO DATA;
 
 -- Display transform EPSG:27700 -> EPSG:4326 with OSTN15 (the grid ships in docker/db/Dockerfile).

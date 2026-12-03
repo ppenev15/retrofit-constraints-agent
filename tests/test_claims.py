@@ -95,3 +95,18 @@ def test_provider_pin_and_budget(monkeypatch, tmp_path):
             llm.complete("answer", [{"role": "user", "content": "q3"}])
     finally:
         llm.set_budget(None)
+
+
+def test_near_boundary_record_must_be_stated_as_boundary():
+    """RULE:NEAR-BOUNDARY: a claim citing a designation the home is on the edge of must say so."""
+    known = KNOWN | {"FZ:7", "RULE:NEAR-BOUNDARY"}
+    kept, unsup, _ = validate_claims([
+        {"section": "constraints", "text": "The home is in Flood Zone 2.", "ids": ["FZ:7", "UPRN:5"]},
+        {"section": "constraints", "text": "The home is not in a conservation area.", "ids": ["CA:1"]},
+        {"section": "constraints", "text": "The home is on the boundary of Flood Zone 2, 1.0 m from its edge; check.",
+         "ids": ["FZ:7", "RULE:NEAR-BOUNDARY"]},
+        {"section": "constraints", "text": "The home is in a conservation area.", "ids": ["CA:1"]},
+    ], known, near_ids={"FZ:7"})
+    assert len(kept) == 3     # CA:1 is not near; the FZ:7 claim that says "boundary" is kept
+    assert [u["text"] for u in unsup] == ["The home is in Flood Zone 2."]
+    assert "RULE:NEAR-BOUNDARY" in unsup[0]["reason"]

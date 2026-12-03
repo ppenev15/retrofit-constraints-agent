@@ -33,8 +33,14 @@ def test_every_home_constraints_are_cited():
             v = out["result"][k]
             if v["status"] == "applies":
                 assert v["records"] and all(r["id"].startswith(p) for r in v["records"])
+            elif v["status"] == "near_boundary":
+                assert k != "listed_building" and "records" not in v
+                assert v["near_boundary"] and all(r["id"].startswith(p) for r in v["near_boundary"])
+                assert "RULE:NEAR-BOUNDARY" in out["citations"]
             else:
                 assert v["status"] == "none_found" and v["checked"].startswith("DS:")
+            for r in v.get("near_boundary", []):
+                assert r["id"].startswith(p)
 
 
 def test_known_constraints():
@@ -86,3 +92,67 @@ def test_hmo_article4_in_lookup_but_not_in_verdicts():
             out = fn(u)
             assert HMO_A4 not in out["citations"]
             assert not any(HMO_A4 in f["cite"] or "PDR:3L" in f["cite"] for f in out["facts"])
+
+
+# --------------------------------------------------------------------------- near-boundary rule
+# UPRNs from make boundary-report (NEAR_BOUNDARY_M = 5 m, OSTN15 load). Open data only.
+FZ2_EDGE_OUTSIDE = 10012798000    # 1.0 m outside the Flood Zone 2 extent: was none_found
+FZ2_EDGE_INSIDE = 10012798001     # 1.0 m inside: was applies FZ2
+FZ3_EDGE_OUTSIDE = 200002470930   # in Zone 2, 2.0 m outside Zone 3
+CA_EDGE = 100120849505            # 2.9 m inside CA:44015792's edge; 2.5 m inside A4:7010009961's edge
+A4_EDGE_OUTSIDE = 100120841643    # 4.4 m outside A4:7010009961 (still in the city-wide HMO direction)
+
+
+def test_near_boundary_is_never_a_clean_in_or_out():
+    from retrofit_agent.config import NEAR_BOUNDARY_M
+    assert NEAR_BOUNDARY_M == 5
+    for u, side in ((FZ2_EDGE_OUTSIDE, "outside"), (FZ2_EDGE_INSIDE, "inside")):
+        out = tools.get_planning_constraints(u)
+        fz = out["result"]["flood_zone"]
+        assert fz["status"] == "near_boundary" and fz["edge"] == "FZ2" and fz["side"] == side
+        assert fz["distance_m"] == 1.0 and fz["zone"] == "1 or 2" and fz["near_boundary"]
+        fact = next(f for f in out["facts"] if "Flood Zone" in f["claim"])
+        assert "On the boundary" in fact["claim"] and "- check" in fact["claim"] and "1.0 m" in fact["claim"]
+        assert "RULE:NEAR-BOUNDARY" in fact["cite"] and any(c.startswith("FZ:") for c in fact["cite"])
+        assert not any(f["claim"].startswith(("In Environment Agency Flood Zone 2 (", "Not in Environment"))
+                       for f in out["facts"])
+    fz = tools.get_planning_constraints(FZ3_EDGE_OUTSIDE)["result"]["flood_zone"]
+    assert (fz["status"], fz["edge"], fz["side"], fz["zone"]) == ("near_boundary", "FZ3", "outside", "2 or 3")
+
+
+def test_near_boundary_conservation_area_and_article_4():
+    out = tools.get_planning_constraints(CA_EDGE)
+    ca, a4 = out["result"]["conservation_area"], out["result"]["article_4"]
+    assert ca["status"] == "near_boundary" and ca["near_boundary"][0]["id"] == "CA:44015792"
+    assert ca["near_boundary"][0]["side"] == "inside" and ca["near_boundary"][0]["distance_m"] == 2.9
+    # still clearly in the city-wide HMO direction, on the edge of the Jericho one
+    assert a4["status"] == "applies" and "A4:7010009961" not in [r["id"] for r in a4["records"]]
+    assert [r["id"] for r in a4["near_boundary"]] == ["A4:7010009961"]
+    a4 = tools.get_planning_constraints(A4_EDGE_OUTSIDE)["result"]["article_4"]
+    assert a4["near_boundary"][0]["side"] == "outside"
+
+
+def test_assessments_assume_a_boundary_designation_may_apply():
+    """Conservative verdicts: the Jericho Article 4 (removes 14A) at 2.5 m/4.4 m from its edge still makes
+    solar need planning permission, stated as a boundary check."""
+    for u in (CA_EDGE, A4_EDGE_OUTSIDE):
+        out = tools.assess_solar_pv(u)
+        assert_well_cited(out)
+        r = out["result"]
+        assert "article_4" in r["boundary_check"]
+        if r["suitability"] not in ("no_own_roof", "poor", "unknown", "constrained"):
+            assert r["suitability"] == "needs_planning_permission"
+            f = next(f for f in out["facts"] if f["claim"].startswith("On the boundary - check: an Article 4"))
+            assert {"A4:7010009961", "RULE:NEAR-BOUNDARY", "RULE:ART4"} <= set(f["cite"])
+    hp = tools.assess_heat_pump(FZ2_EDGE_OUTSIDE)
+    assert hp["result"]["boundary_check"] == ["flood_zone"]
+    assert any(f["claim"].startswith("On the boundary - check: a flood zone") for f in hp["facts"])
+    assert tools.assess_heat_pump(JERICHO)["result"]["boundary_check"] == []
+
+
+def test_near_boundary_ids_feed_the_claim_check():
+    from retrofit_agent import grounding
+    outs = [tools.get_planning_constraints(CA_EDGE), tools.assess_solar_pv(CA_EDGE)]
+    near = grounding.near_boundary_ids(outs)
+    assert {"CA:44015792", "A4:7010009961"} <= near
+    assert not near & {r["id"] for r in outs[0]["result"]["article_4"]["records"]}

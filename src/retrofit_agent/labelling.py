@@ -10,6 +10,7 @@ Import  validates every row (all-or-nothing) and writes
 Expectation syntax (drafted_expected and my_verdict): items separated by " | ", each "key=value".
   conservation_area=applies CA:44015806 | article_4=applies A4:7010009961 A4:7010009964
   listed_building=none_found | flood_zone=applies FZ:Flood_Zones_2_3_Rivers_and_Sea.116654
+  flood_zone=near_boundary FZ:... (within NEAR_BOUNDARY_M of the zone edge: "on the boundary - check")
   heat_pump=possible | solar_pv=needs_planning_permission | wall_insulation=constrained
   uprns=100120816370 100120816371 (street questions) | behaviour=free text (refusals, street questions)
 my_verdict: "agree" accepts the drafted expectation; otherwise give only the keys you change.
@@ -35,7 +36,7 @@ COLUMNS = ["id", "type", "question", "uprn", "tool_facts", "drafted_expected", "
 
 CONSTRAINT_KEYS = {"conservation_area": ("CA:",), "article_4": ("A4:",), "listed_building": ("NHLE:",),
                    "flood_zone": ("FZ:",)}
-CONSTRAINT_STATUS = {"applies", "none_found"}
+CONSTRAINT_STATUS = {"applies", "near_boundary", "none_found"}   # near_boundary: RULE:NEAR-BOUNDARY
 MEASURES = {
     "heat_pump": {"good", "possible", "constrained", "already_installed"},
     "solar_pv": {"good", "needs_planning_permission", "constrained", "poor", "no_own_roof", "unknown"},
@@ -53,7 +54,8 @@ def constraint_expectation(uprn: int) -> dict:
     exp = {}
     for k in CONSTRAINT_KEYS:
         v = r[k]
-        exp[k] = {"status": v["status"], "ids": [x["id"] for x in v.get("records", [])]}
+        exp[k] = {"status": v["status"],
+                  "ids": [x["id"] for x in v.get("records", []) + v.get("near_boundary", [])]}
         if k == "flood_zone":
             exp[k]["zone"] = v["zone"]
     return exp
@@ -183,8 +185,8 @@ def _validate_item(qtype: str, key: str, value: str) -> str | None:
         status, *ids = value.split()
         if status not in CONSTRAINT_STATUS:
             return f"{key}: status must be one of {sorted(CONSTRAINT_STATUS)}, got {status!r}"
-        if status == "applies" and not ids:
-            return f"{key}=applies needs at least one record id"
+        if status in ("applies", "near_boundary") and not ids:
+            return f"{key}={status} needs at least one record id"
         if status == "none_found" and ids:
             return f"{key}=none_found takes no ids"
         bad = [i for i in ids if not i.startswith(CONSTRAINT_KEYS[key])]

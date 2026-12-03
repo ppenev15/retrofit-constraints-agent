@@ -55,7 +55,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from retrofit_agent import agent, llm, privacy, synthetic, tools
-from retrofit_agent.config import BBOX_27700, secret
+from retrofit_agent.config import BBOX_27700, FLOOD_DISPLAY_CLIP_M, NEAR_BOUNDARY_M, secret
 from retrofit_agent.db import connect as _conn
 from retrofit_agent.rules import RULES, rule_citation
 
@@ -129,6 +129,11 @@ OS_TILE_URL = "https://api.os.uk/maps/raster/v1/zxy/{layer}/{z}/{x}/{y}.png"
 OS_STYLES = {"light": "Light_3857", "road": "Road_3857"}   # both OpenData at 7-16 (no Leisure in 3857)
 OS_MIN_ZOOM, OS_MAX_FREE_ZOOM = 7, 16
 OS_STATEMENT = "Contains OS data © Crown copyright and database rights {year}"  # OS os-api-branding
+# Links OS's branding page asks for next to the statement. OS gives no URLs for them, so these are the
+# OS pages that fit (DATA_LICENCES.md, "OS Maps API basemap"): the OS API Service Terms, linked from
+# docs.os.uk "Authentication", and the support contact linked from docs.os.uk "OS API branding".
+OS_TERMS_URL = "https://osdatahub.os.uk/support/legal/api-terms"
+OS_ERROR_URL = "https://www.ordnancesurvey.co.uk/contact-us"
 
 
 @dataclass
@@ -163,6 +168,8 @@ class Verdicts:
         self.error: str | None = None
         self.homes: dict[str, dict[str, str]] = {}      # measure -> {uprn: verdict}
         self.buildings: dict[str, dict[str, Any]] = {}  # measure -> {building_id: {verdict, counts}}
+        self.boundary: dict[str, list[str]] = {}         # uprn -> constraint kinds on the boundary (check)
+        self.boundary_buildings: dict[str, list[str]] = {}  # building_id -> uprns on a boundary
         self._lock = threading.Lock()
 
     def start(self) -> None:
@@ -178,17 +185,26 @@ class Verdicts:
                 homes = c.execute("SELECT uprn, building_id FROM src.home").fetchall()
 
             def one(h):
-                return h, {m: fn(h["uprn"])["result"]["suitability"] for m, fn in MEASURES.items()}
+                return h, {m: fn(h["uprn"])["result"] for m, fn in MEASURES.items()}
             with ThreadPoolExecutor(8) as ex:
                 results = list(ex.map(one, homes))
             by_home = {m: {} for m in MEASURES}
             by_bldg: dict[str, dict[str, Counter]] = {m: {} for m in MEASURES}
-            for h, v in results:
+            boundary: dict[str, list[str]] = {}
+            bnd_bldg: dict[str, list[str]] = {}
+            for h, res in results:
+                v = {m: r["suitability"] for m, r in res.items()}
+                kinds = sorted({k for r in res.values() for k in r.get("boundary_check", [])})
+                if kinds:
+                    boundary[str(h["uprn"])] = kinds
+                    if h["building_id"]:
+                        bnd_bldg.setdefault(h["building_id"], []).append(str(h["uprn"]))
                 for m, verdict in v.items():
                     by_home[m][str(h["uprn"])] = verdict
                     if h["building_id"]:
                         by_bldg[m].setdefault(h["building_id"], Counter())[verdict] += 1
             self.homes = by_home
+            self.boundary, self.boundary_buildings = boundary, bnd_bldg
             self.buildings = {m: {b: {"verdict": next(iter(cnt)) if len(cnt) == 1 else "mixed",
                                       "counts": dict(cnt)} for b, cnt in d.items()}
                               for m, d in by_bldg.items()}
@@ -315,13 +331,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def config():
         return {"basemaps": ([f"os-{k}" for k in OS_STYLES] if os_key else []) + ["osm"],   # first = default
                 "os": {"min_zoom": OS_MIN_ZOOM, "max_zoom": OS_MAX_FREE_ZOOM,
-                       "statement": OS_STATEMENT.format(year=datetime.date.today().year)} if os_key else None,
+                       "statement": OS_STATEMENT.format(year=datetime.date.today().year),
+                       "terms_url": OS_TERMS_URL, "error_url": OS_ERROR_URL,
+                       "logo": "/static/os/os-logo-maps.svg"} if os_key else None,
+                "max_bounds": max_bounds(), "near_boundary_m": NEAR_BOUNDARY_M,
                 "show_addresses": s.show_addresses,
                 "llm": {"enabled": llm_enabled, "budget_usd": s.budget_usd,
                         "spent_usd": round(llm._budget["spent"], 6), "models": llm.MODELS,
                         "rate": guard.state()},
                 "measures": list(MEASURES), "transform": TRANSFORM_NOTE, "bounds": bounds(),
                 "synthetic_epc": synth, "synthetic_notice": synthetic.NOTICE if synth else None}
+
+    def max_bounds() -> list[list[float]]:
+        """Pan limit = the flood display clip box (study bbox + FLOOD_DISPLAY_CLIP_M), so the clipped
+        flood layer's cut edge is never on screen."""
+        if "max_bounds" not in layer_cache:
+            m = FLOOD_DISPLAY_CLIP_M
+            x0, y0, x1, y1 = BBOX_27700
+            with _conn() as c:
+                pts = c.execute("SELECT ST_X(g) x, ST_Y(g) y FROM (SELECT src.to_wgs84(ST_SetSRID(ST_MakePoint(px, py), 27700)) g "
+                                "FROM (VALUES (%s, %s), (%s, %s), (%s, %s), (%s, %s)) v(px, py)) t",
+                                (x0 - m, y0 - m, x0 - m, y1 + m, x1 + m, y0 - m, x1 + m, y1 + m)).fetchall()
+            sw, nw, se, ne = pts
+            # inner lon/lat rectangle of the (slightly rotated) box, inset ~20 m for its curved edges
+            inset = 0.0003
+            layer_cache["max_bounds"] = [[round(max(sw["x"], nw["x"]) + inset, 5), round(max(sw["y"], se["y"]) + inset, 5)],
+                                         [round(min(se["x"], ne["x"]) - inset, 5), round(min(nw["y"], ne["y"]) - inset, 5)]]
+        return layer_cache["max_bounds"]
 
     def bounds() -> list[list[float]]:
         if "bounds" not in layer_cache:
@@ -384,13 +420,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 layer_cache[name] = _feature_collection(c.execute(LAYERS[name], args).fetchall())
         return layer_cache[name]
 
+    @app.get("/api/flood_records")
+    def flood_records(lon: float, lat: float):
+        """EA records (the ones the tools cite) at a clicked map point, for the flood layer popup."""
+        if not (-1.4 < lon < -1.1 and 51.65 < lat < 51.85):
+            raise HTTPException(422, "point outside the map area")
+        with _conn() as c:
+            rows = c.execute("SELECT 'FZ:' || id AS id, flood_zone AS zone FROM src.flood_zone WHERE "
+                             "ST_Intersects(geom, ST_Transform(ST_SetSRID(ST_MakePoint(%s, %s), 4326), 27700)) "
+                             "ORDER BY flood_zone DESC, id", (lon, lat)).fetchall()
+        return {"records": rows}
+
     @app.get("/api/verdicts")
     def get_verdicts():
         if verdicts.status == "pending":
             verdicts.start()
         body = {"status": verdicts.status, "error": verdicts.error}
         if verdicts.status == "ready":
-            body |= {"homes": verdicts.homes, "buildings": verdicts.buildings}
+            body |= {"homes": verdicts.homes, "buildings": verdicts.buildings,
+                     "boundary": verdicts.boundary, "boundary_buildings": verdicts.boundary_buildings,
+                     "near_boundary_m": NEAR_BOUNDARY_M}
         return body
 
     # ------------------------------------------------------------------ building / home / search

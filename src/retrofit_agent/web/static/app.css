@@ -79,3 +79,8 @@ dialog { max-width: 720px; border: 1px solid var(--line); border-radius: 10px; }
   padding: 6px 8px; font-size: 12.5px; margin: 6px 0; }
 .synth-banner { background: #263238; color: #fff; border-left: 4px solid #ffd54f; padding: 5px 10px; border-radius: 6px; font-size: 13px;
   box-shadow: 0 1px 4px rgb(0 0 0 / .25); }
+.sw.bnd { background: transparent !important; border-width: 2px; border-style: dashed; }
+.bnd-tag { font-size: 11px; font-weight: 600; padding: 0 6px; border-radius: 8px; white-space: nowrap;
+  border: 1.5px dashed #5b2a86; color: #5b2a86; background: #f6f0fb; }
+.os-logo { padding: 8px; line-height: 0; pointer-events: none; }   /* exclusion zone around the logo */
+.os-logo img { width: 90px; height: 24px; }

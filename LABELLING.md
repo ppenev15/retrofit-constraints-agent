@@ -45,7 +45,11 @@ note it rather than labelling against a rule that doesn't exist yet.
 
 ### Constraints (every home question)
 
-Each constraint is `applies <ids>` or `none_found`:
+Each constraint is `applies <ids>`, `near_boundary <ids>` or `none_found`. `near_boundary` (added
+2026-12-03): the home's UPRN point is within `NEAR_BOUNDARY_M` (config, default 5 m, to be confirmed)
+of the edge of the conservation area, Article 4 area or flood zone. The tools then report "on the
+boundary - check" with the distance, never a clean in/out (`RULE:NEAR-BOUNDARY`). List the ids of the
+designations whose edge is near. Listed buildings have no `near_boundary` state.
 
 - **conservation_area**: the home's position (OS Open UPRN point) is inside the conservation area
   polygon. Id: `CA:<planning.data entity>`.

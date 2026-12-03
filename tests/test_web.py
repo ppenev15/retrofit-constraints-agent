@@ -7,6 +7,7 @@ import datetime
 import json
 import logging
 import os
+import re
 
 import httpx
 import psycopg
@@ -16,7 +17,7 @@ from pyproj import Geod
 from pyproj.transformer import TransformerGroup
 
 from retrofit_agent import agent, llm, privacy
-from retrofit_agent.config import DATABASE_URL, ROOT
+from retrofit_agent.config import BBOX_27700, DATABASE_URL, ROOT
 from retrofit_agent.web import app as web
 
 try:
@@ -28,6 +29,8 @@ except psycopg.OperationalError:
 pytestmark = pytest.mark.skipif(not DB, reason="PostGIS not reachable / not loaded")
 
 LISTED_WALTON = 100120841598     # in NHLE 1047101
+FZ2_EDGE_OUTSIDE = 10012798000   # 1.0 m outside the Flood Zone 2 extent (near-boundary rule)
+CA_EDGE = 100120849505           # 2.9 m inside CA:44015792's edge
 OSNEY_FZ3 = 100120816370         # Osney Town CA, Flood Zone 3
 JERICHO = 100120810558           # Jericho CA + Article 4
 BASE = "http://127.0.0.1:8765"
@@ -158,8 +161,18 @@ def test_flood_layer_dissolved_and_clipped(client):
     for f in fc["features"]:
         assert f["geometry"]["type"] == "MultiPolygon"
         assert set(f["properties"]["records"].split(",")) <= ids
-    assert db_one("""SELECT bool_and(ST_CoveredBy(d.geom, ST_Buffer((SELECT ST_Union(geom) FROM src.study_area), 200.01)))
-                     FROM src.flood_zone_display d""")[0]
+    # Clipped to the box (study bbox + FLOOD_DISPLAY_CLIP_M), not to the study area: within the box, every
+    # edge is the data's own (the wide extract reaches past the box on every side).
+    from retrofit_agent.config import FLOOD_DISPLAY_CLIP_M as M
+    x0, y0, x1, y1 = BBOX_27700
+    box = (x0 - M, y0 - M, x1 + M, y1 + M)
+    assert db_one("SELECT ST_Extent(geom)::box2d = ST_MakeEnvelope(%s, %s, %s, %s)::box2d FROM src.flood_zone_display",
+                  *box)[0]
+    assert db_one("SELECT ST_Contains(ST_Envelope(ST_Collect(geom)), ST_MakeEnvelope(%s, %s, %s, %s, 27700)) "
+                  "FROM src.flood_zone_wide", *box)[0]
+    # the box in the SQL view is the one in config.py
+    sql = (ROOT / "sql" / "schema.sql").read_text()
+    assert f"ST_MakeEnvelope({x0:g} - {M:g}, {y0:g} - {M:g}, {x1:g} + {M:g}, {y1:g} + {M:g}, 27700)" in sql
     # Dissolved: no two parts of one zone touch along an edge (a seam would leave them as separate parts).
     assert not db_one("""SELECT bool_or(ST_Length(ST_Intersection(a.geom, b.geom)) > 0.5)
                          FROM (SELECT zone, (ST_Dump(geom)).path p, (ST_Dump(geom)).geom FROM src.flood_zone_display) a
@@ -172,6 +185,32 @@ def test_flood_display_does_not_change_constraints(client):
     k = client.get(f"/api/home/{OSNEY_FZ3}").json()["constraints"]["result"]["flood_zone"]
     assert k["zone"] == "FZ3" and all(db_one("SELECT 1 FROM src.flood_zone WHERE 'FZ:' || id = %s", r["id"])
                                       for r in k["records"])
+
+
+def test_pan_limit_is_the_flood_clip_box(client):
+    """maxBounds sits just inside the clip box, so the flood layer's cut edge can never be on screen."""
+    from retrofit_agent.config import FLOOD_DISPLAY_CLIP_M as M
+    (w, s_), (e, n) = client.get("/api/config").json()["max_bounds"]
+    x0, y0, x1, y1 = BBOX_27700
+    inside = db_one("SELECT ST_Covers(src.to_wgs84(ST_MakeEnvelope(%s, %s, %s, %s, 27700)), "
+                    "ST_MakeEnvelope(%s, %s, %s, %s, 4326)) ", x0 - M, y0 - M, x1 + M, y1 + M, w, s_, e, n)[0]
+    assert inside
+    bw, bs = db_to_wgs84(x0 - M, y0 - M)
+    assert w - bw < 0.002 and s_ - bs < 0.002            # and not much smaller than the box
+
+
+def test_flood_records_at_a_point(client):
+    lon, lat = db_one("SELECT ST_X(g), ST_Y(g) FROM (SELECT src.to_wgs84(geom) g FROM src.os_uprn WHERE uprn = %s) t",
+                      OSNEY_FZ3)
+    recs = client.get("/api/flood_records", params={"lon": lon, "lat": lat}).json()["records"]
+    k = client.get(f"/api/home/{OSNEY_FZ3}").json()["constraints"]["result"]["flood_zone"]
+    assert {r["id"] for r in k["records"]} <= {r["id"] for r in recs}
+    assert client.get("/api/flood_records", params={"lon": 0, "lat": 0}).status_code == 422
+
+
+def test_study_area_outline_unchanged(client):
+    """Owner: leave the study-area outline exactly as it is (convex hull of footprints + 20 m)."""
+    assert [round(r[0]) for r in db_all("SELECT ST_Area(geom) FROM src.study_area ORDER BY area")] == [259978, 50836]
 
 
 def test_listed_layer_limited_to_study_area_plus_100m(client):
@@ -329,6 +368,28 @@ def test_verdicts_roll_up_per_building(client, monkeypatch):
     assert r["homes"]["solar_pv"][str(uprns[0])] == "poor"
 
 
+def test_verdicts_flag_homes_on_a_boundary(client):
+    """Real tools, all homes: the map's dashed outline comes from these flags (RULE:NEAR-BOUNDARY)."""
+    v = client.app.state.verdicts
+    v._compute()
+    assert v.status == "ready", v.error
+    r = client.get("/api/verdicts").json()
+    assert r["near_boundary_m"] == 5
+    assert len(r["boundary"]) == 34                      # make boundary-report, 5 m
+    assert r["boundary"][str(FZ2_EDGE_OUTSIDE)] == ["flood_zone"]
+    assert set(r["boundary"][str(CA_EDGE)]) == {"conservation_area", "article_4"}
+    for bid, uprns in r["boundary_buildings"].items():
+        assert all(u in r["boundary"] for u in uprns)
+
+
+def test_panel_shows_boundary_check(client):
+    h = client.get(f"/api/home/{FZ2_EDGE_OUTSIDE}").json()
+    fz = h["constraints"]["result"]["flood_zone"]
+    assert fz["status"] == "near_boundary" and fz["side"] == "outside" and fz["distance_m"] == 1.0
+    assert "RULE:NEAR-BOUNDARY" in h["citations"]
+    assert all(a["result"]["boundary_check"] == ["flood_zone"] for a in h["assessments"].values())
+
+
 # --------------------------------------------------------------------------- Ask the AI
 
 class FakeProvider:
@@ -393,6 +454,35 @@ def test_ask_runs_agent_with_uprn_only(make_client, fake_llm):
     assert not privacy.find_leaks(r.text)
 
 
+def test_ask_sends_boundary_facts_and_drops_clean_claims(make_client, fake_llm, monkeypatch):
+    """A near-boundary home: the LLM gets the "On the boundary - check" fact with its ids, and a claim
+    stating that flood zone as a clean in/out is dropped by code."""
+    p = fake_llm(FZ2_EDGE_OUTSIDE)
+    fz_id = client_fz = None
+    c = make_client(llm_enabled=True, budget_usd=0.10)
+    fz_id = c.get(f"/api/home/{FZ2_EDGE_OUTSIDE}").json()["constraints"]["result"]["flood_zone"]["near_boundary"][0]["id"]
+    orig = p.chat
+
+    def chat(model, messages, tools, temperature, max_tokens, **kw):
+        out = orig(model, messages, tools, temperature, max_tokens, **kw)
+        if kw.get("response_format"):
+            out["choices"][0]["message"]["content"] = json.dumps({"claims": [
+                {"section": "constraints", "text": "The home is not in a flood zone.", "ids": [fz_id]},
+                {"section": "constraints", "text": "The home is on the boundary of Flood Zone 2, 1.0 m from its "
+                 "edge, so check.", "ids": [fz_id, "RULE:NEAR-BOUNDARY"]}]})
+        return out
+    monkeypatch.setattr(p, "chat", chat)
+    p.requests.clear()
+    r = c.post("/api/ask", json={"uprn": FZ2_EDGE_OUTSIDE, "measure": "heat_pump"}, headers=UI)
+    assert r.status_code == 200, r.text
+    a = r.json()
+    sent = json.dumps(p.requests)
+    assert "On the boundary of Environment Agency Flood Zone 2 - check" in sent and "RULE:NEAR-BOUNDARY" in sent
+    assert [c_["text"][:30] for c_ in a["claims"]] == ["The home is on the boundary of"]
+    assert a["unsupported"][0]["text"] == "The home is not in a flood zone." and "NEAR-BOUNDARY" in a["unsupported"][0]["reason"]
+    assert client_fz is None
+
+
 def test_ask_rate_limited(make_client, fake_llm):
     fake_llm(JERICHO)
     c = make_client(llm_enabled=True, budget_usd=0.10, min_interval_s=60, max_per_hour=5)
@@ -444,6 +534,19 @@ def test_os_tiles_off_without_key(client):
     assert client.get(f"/tiles/os/light/{OX16}.png").status_code == 404
     cfg = client.get("/api/config").json()
     assert cfg["basemaps"] == ["osm"] and cfg["os"] is None
+
+
+def test_os_branding_logo_and_links(make_client):
+    """docs.os.uk "OS API branding": logo in the map, copyright statement + terms + error-reporting links."""
+    c = make_client(os_api_key=OS_KEY)
+    os_cfg = c.get("/api/config").json()["os"]
+    assert os_cfg["terms_url"] == "https://osdatahub.os.uk/support/legal/api-terms"
+    assert os_cfg["error_url"].startswith("https://www.ordnancesurvey.co.uk/")
+    logo = c.get(os_cfg["logo"])
+    assert logo.status_code == 200 and logo.text.lstrip().startswith("<svg") and 'width="90"' in logo.text
+    assert not re.search(r"<script|on\w+=|javascript:|href=", logo.text, re.I)   # vendored, inert
+    js = c.get("/static/app.js").text
+    assert "os-logo" in js and "terms_url" in js and "error_url" in js
 
 
 def test_os_light_default_road_offered_osm_fallback(make_client):

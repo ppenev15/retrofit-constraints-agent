@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from retrofit_agent import pvgis, synthetic
+from retrofit_agent.config import NEAR_BOUNDARY_M
 from retrofit_agent.db import connect as _conn
 from retrofit_agent.rules import rule_citation
 
@@ -172,64 +173,101 @@ def get_home_profile(uprn: int) -> dict:
 def get_planning_constraints(uprn: int) -> dict:
     """Conservation area, Article 4, listed building and flood zone status at the home's UPRN point.
 
-    Each category is 'applies' (with record ids) or 'none_found' (citing the dataset checked).
+    Each polygon category is 'applies' (with record ids), 'near_boundary' or 'none_found' (citing the
+    dataset checked). near_boundary: the UPRN point is within NEAR_BOUNDARY_M of the designation's edge
+    (flood zones: of the dissolved zone extent), so it is reported as "on the boundary - check" with the
+    distance and the side the data puts it on, never as a clean in/out (RULE:NEAR-BOUNDARY). Records
+    whose edge is near sit in `near_boundary`; `records` holds only clear hits. Listed status is
+    matched by address/polygon, not by boundary distance, so it has no near_boundary state.
     """
     ev = Evidence()
     out: dict[str, Any] = {}
+    x_m = NEAR_BOUNDARY_M
     with _conn() as c, c.cursor() as cur:
         h = _home(cur, uprn)
         u = _uprn_cite(ev, h)
         pt = "(SELECT geom FROM src.os_uprn WHERE uprn = %(u)s)"
+        edge = (f"ST_Intersects(geom, {pt}) AS inside, ST_Distance(ST_Boundary(geom), {pt}) AS edge_m")
 
-        cur.execute(f"SELECT entity, reference, name, designation_date, document_url "
-                    f"FROM src.conservation_area WHERE ST_Intersects(geom, {pt})", {"u": uprn})
+        def status(clear, near):
+            return "applies" if clear else ("near_boundary" if near else "none_found")
+
+        def where(r):
+            return f"{r['edge_m']:.1f} m from its edge ({'inside' if r['inside'] else 'outside'} it in the data)"
+
+        def near_entry(cid, r, **extra):
+            return {"id": cid, "name": r["name"], "distance_m": round(r["edge_m"], 1),
+                    "side": "inside" if r["inside"] else "outside", **extra}
+
+        cur.execute(f"SELECT entity, reference, name, designation_date, document_url, {edge} "
+                    f"FROM src.conservation_area WHERE ST_DWithin(geom, {pt}, %(x)s) ORDER BY entity",
+                    {"u": uprn, "x": x_m})
         rows = cur.fetchall()
-        if rows:
-            out["conservation_area"] = {"status": "applies", "records": []}
-            for r in rows:
-                cid = ev.cite(f"CA:{r['entity']}", {
-                    "source": "planning.data.gov.uk conservation-area", "name": r["name"],
-                    "lpa_reference": r["reference"], "designated": str(r["designation_date"]),
-                    "url": f"https://www.planning.data.gov.uk/entity/{r['entity']}",
-                    "document_url": r["document_url"]})
+        clear = [r for r in rows if r["inside"] and r["edge_m"] > x_m]
+        near = [r for r in rows if r["edge_m"] <= x_m]
+        out["conservation_area"] = {"status": status(clear, near)}
+        if clear:
+            out["conservation_area"]["records"] = []
+        for r in clear + near:
+            cid = ev.cite(f"CA:{r['entity']}", {
+                "source": "planning.data.gov.uk conservation-area", "name": r["name"],
+                "lpa_reference": r["reference"], "designated": str(r["designation_date"]),
+                "url": f"https://www.planning.data.gov.uk/entity/{r['entity']}",
+                "document_url": r["document_url"]})
+            if r in clear:
                 out["conservation_area"]["records"].append({"id": cid, "name": r["name"]})
                 ev.fact(f"In the {r['name']} Conservation Area (designated {r['designation_date']})", cid, u)
-        else:
+            else:
+                out["conservation_area"].setdefault("near_boundary", []).append(near_entry(cid, r))
+                ev.fact(f"On the boundary of the {r['name']} Conservation Area - check: {where(r)}",
+                        cid, u, ev.rule("NEAR-BOUNDARY"))
+        if not clear and not near:
             ds = _dataset_cite(ev, cur, "conservation-area")
-            out["conservation_area"] = {"status": "none_found", "checked": ds}
+            out["conservation_area"]["checked"] = ds
             ev.fact("No conservation area found at this location in the dataset checked", ds, u)
 
-        cur.execute(f"SELECT entity, reference, name, start_date, pd_rights "
-                    f"FROM src.article4_area WHERE ST_Intersects(geom, {pt})", {"u": uprn})
+        cur.execute(f"SELECT entity, reference, name, start_date, pd_rights, {edge} "
+                    f"FROM src.article4_area WHERE ST_DWithin(geom, {pt}, %(x)s) ORDER BY entity",
+                    {"u": uprn, "x": x_m})
         rows = cur.fetchall()
-        if rows:
-            out["article_4"] = {"status": "applies", "records": []}
-            for r in rows:
-                cid = ev.cite(f"A4:{r['entity']}", {
-                    "source": "planning.data.gov.uk article-4-direction-area", "name": r["name"],
-                    "lpa_reference": r["reference"], "start_date": str(r["start_date"]),
-                    "url": f"https://www.planning.data.gov.uk/entity/{r['entity']}"})
-                cur.execute("SELECT reference, entity, name FROM src.pd_right WHERE reference = ANY(%s) "
-                            "ORDER BY reference", (r["pd_rights"],))
-                rights = []
-                for p in cur.fetchall():
-                    pid = ev.cite(f"PDR:{p['reference']}", {
-                        "source": "planning.data.gov.uk permitted-development-right", "name": p["name"],
-                        "url": f"https://www.planning.data.gov.uk/entity/{p['entity']}"})
-                    rights.append({"code": p["reference"], "name": p["name"], "id": pid})
-                relevant = bool(RETROFIT_PD_CODES & {x["code"] for x in rights})
+        clear = [r for r in rows if r["inside"] and r["edge_m"] > x_m]
+        near = [r for r in rows if r["edge_m"] <= x_m]
+        out["article_4"] = {"status": status(clear, near)}
+        if clear:
+            out["article_4"]["records"] = []
+        for r in clear + near:
+            cid = ev.cite(f"A4:{r['entity']}", {
+                "source": "planning.data.gov.uk article-4-direction-area", "name": r["name"],
+                "lpa_reference": r["reference"], "start_date": str(r["start_date"]),
+                "url": f"https://www.planning.data.gov.uk/entity/{r['entity']}"})
+            cur.execute("SELECT reference, entity, name FROM src.pd_right WHERE reference = ANY(%s) "
+                        "ORDER BY reference", (r["pd_rights"],))
+            rights = []
+            for p in cur.fetchall():
+                pid = ev.cite(f"PDR:{p['reference']}", {
+                    "source": "planning.data.gov.uk permitted-development-right", "name": p["name"],
+                    "url": f"https://www.planning.data.gov.uk/entity/{p['entity']}"})
+                rights.append({"code": p["reference"], "name": p["name"], "id": pid})
+            relevant = bool(RETROFIT_PD_CODES & {x["code"] for x in rights})
+            removes = "; ".join(f"{x['code']} {x['name']}" for x in rights)
+            if r in clear:
                 out["article_4"]["records"].append({"id": cid, "name": r["name"], "rights_removed": rights,
                                                     "relevant_to_retrofit": relevant})
-                ev.fact(f"Covered by {r['name']}, which removes permitted development rights: "
-                        + "; ".join(f"{x['code']} {x['name']}" for x in rights),
+                ev.fact(f"Covered by {r['name']}, which removes permitted development rights: {removes}",
                         cid, *[x["id"] for x in rights], u)
-                if not relevant:
-                    ev.fact(f"{r['name']} does not control heat pumps, solar panels or wall insulation, so it "
-                            "is not used in retrofit verdicts", cid, *[x["id"] for x in rights],
-                            ev.rule("ART4-SCOPE"))
-        else:
+            else:
+                out["article_4"].setdefault("near_boundary", []).append(
+                    near_entry(cid, r, rights_removed=rights, relevant_to_retrofit=relevant))
+                ev.fact(f"On the boundary of {r['name']} - check: {where(r)}; if it applies, it removes "
+                        f"permitted development rights: {removes}",
+                        cid, *[x["id"] for x in rights], u, ev.rule("NEAR-BOUNDARY"))
+            if not relevant:
+                ev.fact(f"{r['name']} does not control heat pumps, solar panels or wall insulation, so it "
+                        "is not used in retrofit verdicts", cid, *[x["id"] for x in rights],
+                        ev.rule("ART4-SCOPE"))
+        if not clear and not near:
             ds = _dataset_cite(ev, cur, "article-4-direction-area")
-            out["article_4"] = {"status": "none_found", "checked": ds}
+            out["article_4"]["checked"] = ds
             ev.fact("No Article 4 direction area found at this location in the dataset checked", ds, u)
 
         # Listed: precomputed matches (see sql/schema.sql: point_in_polygon / address_range).
@@ -272,17 +310,40 @@ def get_planning_constraints(uprn: int) -> dict:
                 ev.fact(f"Listed building '{r['name']}' (Grade {r['grade']}) is recorded {r['dist_m']:.0f} m away; "
                         "works visible from it may affect its setting", cid, u)
 
+        # Flood: in/out and zone from the EA records at the point; near-boundary from the dissolved
+        # zone extents (src.flood_extent), because EA records are tiles whose edges can be seams.
+        cur.execute(f"SELECT zone, {edge} FROM src.flood_extent", {"u": uprn})
+        ext = {r["zone"]: r for r in cur.fetchall()}
+
+        def fz_cite(r):
+            return ev.cite(f"FZ:{r['id']}", {
+                "source": "Environment Agency Flood Map for Planning (Rivers and Sea)",
+                "flood_zone": r["flood_zone"], "flood_source": r["flood_source"], "origin": r["origin"]})
+
+        e2, e3 = ext.get("FZ2"), ext.get("FZ3")
+        near_edge = (e2 if e2 and e2["edge_m"] <= x_m else
+                     e3 if e3 and e2 and e2["inside"] and e3["edge_m"] <= x_m else None)
         cur.execute(f"SELECT id, flood_zone, flood_source, origin FROM src.flood_zone "
-                    f"WHERE ST_Intersects(geom, {pt}) ORDER BY flood_zone DESC", {"u": uprn})
+                    f"WHERE ST_Intersects(geom, {pt}) ORDER BY flood_zone DESC, id", {"u": uprn})
         rows = cur.fetchall()
-        if rows:
+        if near_edge:
+            zone_edge = "FZ2" if near_edge is e2 else "FZ3"
+            # cite the records forming that edge near the home (and, at the Zone 3 edge, the Zone 2 at the point)
+            cur.execute(f"SELECT id, flood_zone, flood_source, origin FROM src.flood_zone "
+                        f"WHERE ST_DWithin(geom, {pt}, %(x)s) AND (%(z)s = 'FZ2' OR flood_zone = 'FZ3') "
+                        f"ORDER BY flood_zone DESC, id", {"u": uprn, "x": x_m, "z": zone_edge})
+            recs = [{"id": fz_cite(r), "zone": r["flood_zone"]} for r in cur.fetchall()]
+            side = "inside" if near_edge["inside"] else "outside"
+            out["flood_zone"] = {
+                "status": "near_boundary", "edge": zone_edge, "distance_m": round(near_edge["edge_m"], 1),
+                "side": side, "zone": "1 or 2" if zone_edge == "FZ2" else "2 or 3", "near_boundary": recs}
+            lead = ("" if zone_edge == "FZ2" else "In Environment Agency Flood Zone 2 at least; ")
+            ev.fact(f"{lead}On the boundary of Environment Agency Flood Zone {zone_edge[-1]} - check: "
+                    f"{near_edge['edge_m']:.1f} m from its edge ({side} it in the data)",
+                    *[r["id"] for r in recs], u, ev.rule("NEAR-BOUNDARY"))
+        elif rows:
             top = rows[0]["flood_zone"]
-            recs = []
-            for r in rows:
-                cid = ev.cite(f"FZ:{r['id']}", {
-                    "source": "Environment Agency Flood Map for Planning (Rivers and Sea)",
-                    "flood_zone": r["flood_zone"], "flood_source": r["flood_source"], "origin": r["origin"]})
-                recs.append({"id": cid, "zone": r["flood_zone"]})
+            recs = [{"id": fz_cite(r), "zone": r["flood_zone"]} for r in rows]
             out["flood_zone"] = {"status": "applies", "zone": top, "records": recs}
             ev.fact(f"In Environment Agency Flood Zone {top[-1]} ({rows[0]['flood_source']})",
                     *[x["id"] for x in recs if x["zone"] == top], u)
@@ -310,9 +371,25 @@ def _ids(k: dict, key: str) -> list[str]:
     return [r["id"] for r in k["result"].get(key, {}).get("records", [])]
 
 
-def _a4_removes(k: dict, code: str) -> list[str]:
+def _near(k: dict, key: str) -> list[str]:
+    """Ids of designations whose edge is within NEAR_BOUNDARY_M (status near_boundary entries)."""
+    return [r["id"] for r in k["result"].get(key, {}).get("near_boundary", [])]
+
+
+def _boundary_check(k: dict) -> list[str]:
+    return [key for key in ("conservation_area", "article_4", "flood_zone") if _near(k, key)]
+
+
+def _near_fact(ev: Evidence, k: dict, ids: list[str], text: str, *rules: str) -> None:
+    """Assessment fact for a designation that may apply (home on its boundary): stated as a check,
+    and the verdict assumes it applies (conservative)."""
+    ev.fact(f"On the boundary - check: {text}; this assessment assumes it may apply", *ids,
+            ev.rule("NEAR-BOUNDARY"), *[ev.rule(r) for r in rules])
+
+
+def _a4_removes(k: dict, code: str, near: bool = False) -> list[str]:
     ids = []
-    for r in k["result"].get("article_4", {}).get("records", []):
+    for r in k["result"].get("article_4", {}).get("near_boundary" if near else "records", []):
         if not r["relevant_to_retrofit"]:
             continue
         for right in r["rights_removed"]:
@@ -349,12 +426,21 @@ def assess_heat_pump(uprn: int) -> dict:
         if a4 := _a4_removes(k, "14G"):
             verdict = "constrained"
             ev.fact("An Article 4 direction removes PD rights for air source heat pumps here", *a4, ev.rule("ART4"))
+        elif a4n := _a4_removes(k, "14G", near=True):
+            verdict = "constrained"
+            _near_fact(ev, k, a4n, "an Article 4 direction that removes PD rights for air source heat pumps",
+                       "ART4")
     if ca := _ids(k, "conservation_area"):
         ev.fact("Conservation area: heat pump PD conditions are tighter (e.g. siting relative to a highway); "
                 "confirm with Oxford City Council", *ca, ev.rule("GPDO-P14"))
+    elif can := _near(k, "conservation_area"):
+        _near_fact(ev, k, can, "a conservation area, where heat pump PD conditions are tighter", "GPDO-P14")
     if fz := _ids(k, "flood_zone"):
         ev.fact("Flood zone: mount the outdoor unit above expected flood level", *fz, ev.rule("FLOOD-KIT"))
-    return ev.out({"uprn": uprn, "measure": "air_source_heat_pump", "suitability": verdict})
+    elif fzn := _near(k, "flood_zone"):
+        _near_fact(ev, k, fzn, "a flood zone; mount the outdoor unit above expected flood level", "FLOOD-KIT")
+    return ev.out({"uprn": uprn, "measure": "air_source_heat_pump", "suitability": verdict,
+                   "boundary_check": _boundary_check(k)})
 
 
 def assess_solar_pv(uprn: int) -> dict:
@@ -363,7 +449,7 @@ def assess_solar_pv(uprn: int) -> dict:
     e = p["result"]["epc"]
     epc = f"EPC:{e['certificate_number']}"
     roof = (e["roof"] or "").lower()
-    result: dict[str, Any] = {"uprn": uprn, "measure": "solar_pv"}
+    result: dict[str, Any] = {"uprn": uprn, "measure": "solar_pv", "boundary_check": _boundary_check(k)}
     if "another dwelling above" in roof or "other premises above" in roof:
         ev.fact(f"EPC roof: '{e['roof']}' - no roof of its own", epc, ev.rule("PV-NOROOF"))
         result["suitability"] = "no_own_roof"
@@ -401,14 +487,22 @@ def assess_solar_pv(uprn: int) -> dict:
         verdict = "needs_planning_permission"
         ev.fact("An Article 4 direction removes PD rights for solar on dwellings here, so panels need "
                 "a planning application", *a4, ev.rule("ART4"))
+    elif a4n := _a4_removes(k, "14A", near=True):
+        verdict = "needs_planning_permission"
+        _near_fact(ev, k, a4n, "an Article 4 direction that removes PD rights for solar on dwellings "
+                   "(panels would need a planning application)", "ART4")
     if lb := _ids(k, "listed_building"):
         verdict = "constrained"
         ev.fact("Listed building: panels need listed building consent", *lb, ev.rule("LBC"))
     if ca := _ids(k, "conservation_area"):
         ev.fact("Conservation area: PD for solar excludes walls fronting a highway and visibility matters; "
                 "confirm with Oxford City Council", *ca, ev.rule("GPDO-P14"))
+    elif can := _near(k, "conservation_area"):
+        _near_fact(ev, k, can, "a conservation area, where PD for solar is tighter", "GPDO-P14")
     if fz := _ids(k, "flood_zone"):
         ev.fact("Flood zone: put inverter/battery above expected flood level", *fz, ev.rule("FLOOD-KIT"))
+    elif fzn := _near(k, "flood_zone"):
+        _near_fact(ev, k, fzn, "a flood zone; put inverter/battery above expected flood level", "FLOOD-KIT")
     result["suitability"] = verdict
     return ev.out(result)
 
@@ -433,10 +527,12 @@ def assess_wall_insulation(uprn: int) -> dict:
     epc = f"EPC:{e['certificate_number']}"
     if not e["walls"]:
         ev.fact("EPC has no wall description", epc)
-        return ev.out({"uprn": uprn, "measure": "wall_insulation", "suitability": "unknown"})
+        return ev.out({"uprn": uprn, "measure": "wall_insulation", "suitability": "unknown",
+                       "boundary_check": _boundary_check(k)})
     kind = _wall_kind(e["walls"])
     ev.fact(f"EPC walls: '{e['walls']}'", epc)
-    result: dict[str, Any] = {"uprn": uprn, "measure": "wall_insulation", "wall_type": kind}
+    result: dict[str, Any] = {"uprn": uprn, "measure": "wall_insulation", "wall_type": kind,
+                              "boundary_check": _boundary_check(k)}
     if kind == "insulated":
         result["suitability"] = "already_insulated"
     elif kind == "cavity_unfilled":
@@ -452,10 +548,18 @@ def assess_wall_insulation(uprn: int) -> dict:
             ewi_blockers += ca
             ev.fact("Conservation area: external cladding is not permitted development, so EWI needs "
                     "planning permission", *ca, ev.rule("GPDO-P1"))
+        elif can := _near(k, "conservation_area"):
+            ewi_blockers += can
+            _near_fact(ev, k, can, "a conservation area, where external cladding is not permitted "
+                       "development (EWI would need planning permission)", "GPDO-P1")
         if a4 := _a4_removes(k, "1A"):
             ewi_blockers += a4
             ev.fact("Article 4 direction removes Class 1A alterations, so external changes need planning "
                     "permission", *a4, ev.rule("ART4"))
+        elif a4n := _a4_removes(k, "1A", near=True):
+            ewi_blockers += a4n
+            _near_fact(ev, k, a4n, "an Article 4 direction that removes Class 1A alterations (external "
+                       "changes would need planning permission)", "ART4")
         if ewi_blockers:
             result["external_wall_insulation"] = "needs_planning_permission"
             result["options"] = ["internal_wall_insulation", "external_wall_insulation (planning permission)"]

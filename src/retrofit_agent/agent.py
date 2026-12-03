@@ -6,7 +6,9 @@
    given the question and the (trimmed) tool facts.
 4. Code validates every claim (no LLM): each id must have been returned by a tool, and a claim that
    mentions a constraint must cite a record of that kind. Invalid ids are stripped; a claim left with
-   no valid id, or failing the constraint rule, is dropped and listed as "unsupported".
+   no valid id, or failing the constraint rule, is dropped and listed as "unsupported". A claim citing
+   a designation the home is on the boundary of (status near_boundary) must say "boundary", or it is
+   dropped: a near-boundary designation is never stated as a clean in/out (RULE:NEAR-BOUNDARY).
 5. Code renders the kept claims as text; the sentence-level grounding checker runs on that text as a
    second line of defence.
 
@@ -48,6 +50,8 @@ copied exactly (e.g. CA:44015795, EPC:0000-0000-0000-0000-0000, RULE:LBC, DS:flo
 - Article 4 records with "relevant_to_retrofit": false (e.g. the city-wide HMO direction) may be listed
   as constraints but must not be used to justify a retrofit verdict.
 - Do not write caveats, disclaimers or "confirm with the council" advice: the app adds a fixed caveat.
+  Exception: a constraint with status "near_boundary" must be stated as "on the boundary - check", with
+  its distance, citing its record id and RULE:NEAR-BOUNDARY; never say the home is clearly in or out.
 - If the home was not found or the question is out of scope, say so in one claim citing the DS: or
   UPRN: id you have; if you have no id at all, submit no claims.
 - Sections: "verdict" (one or two per measure) and "constraints". Keep it short."""
@@ -105,8 +109,10 @@ def _call_tool(name: str, args: dict) -> dict:
         return {"error": str(e)}
 
 
-def validate_claims(claims: list[dict], known: set[str]) -> tuple[list[dict], list[dict], list[str]]:
-    """-> (kept, unsupported, stripped ids). Deterministic; see module docstring."""
+def validate_claims(claims: list[dict], known: set[str], near_ids: frozenset[str] | set[str] = frozenset()
+                    ) -> tuple[list[dict], list[dict], list[str]]:
+    """-> (kept, unsupported, stripped ids). Deterministic; see module docstring.
+    near_ids: record ids of designations the home is on the boundary of (grounding.near_boundary_ids)."""
     kept, unsupported, stripped = [], [], []
     for c in claims:
         text = grounding.CITE_RE.sub("", str(c.get("text", ""))).strip()
@@ -127,6 +133,10 @@ def validate_claims(claims: list[dict], known: set[str]) -> tuple[list[dict], li
         missing = grounding.missing_constraint_kinds(text, good)
         if missing:
             unsupported.append({**claim, "reason": f"mentions {', '.join(missing)} without a matching record id"})
+            continue
+        if (near := [i for i in good if i in near_ids]) and not re.search(r"\bboundar", text, re.I):
+            unsupported.append({**claim, "reason": f"states {', '.join(near)} as a clean in/out, but the home "
+                                                   "is on its boundary (RULE:NEAR-BOUNDARY)"})
             continue
         stripped += bad
         kept.append(claim)
@@ -182,7 +192,8 @@ def answer(question: str, max_steps: int = 6, final_provider: str | None = None,
     except (json.JSONDecodeError, AttributeError):
         claims = []  # unparseable answer: nothing is shown
     known = grounding.known_ids_from(run.tool_outputs)
-    run.claims, run.unsupported, run.stripped_ids = validate_claims(claims, known)
+    run.claims, run.unsupported, run.stripped_ids = validate_claims(
+        claims, known, grounding.near_boundary_ids(run.tool_outputs))
     run.answer = render(run.claims)
     run.grounding_issues = [i.__dict__ for i in grounding.check(run.answer, known)]  # second line
     run.usage = llm.usage_summary(run.run_id)

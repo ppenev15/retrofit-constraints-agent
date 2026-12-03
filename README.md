@@ -83,11 +83,21 @@ step). It serves on 127.0.0.1 only, and there is no host option.
 - **Map styling** (display only; the tools still read the full records):
   - *Study area*: one dashed outline per neighbourhood (Jericho, Osney Town), the convex hull of the
     homes' footprints + 20 m (`src.study_area`).
-  - *Flood zones*: dissolved per zone, so the EA polygons show no seams, and clipped to the study area
-    + 200 m, so there are no rectangle edges (`src.flood_zone_display`). Zone 2, whose extent includes
-    Zone 3, is drawn light, with Zone 3 darker on top. Clicking a shape lists the EA record ids it merges.
+  - *Flood zones*: a display-only EA extract covering the study bbox + 2.5 km
+    (`make fetch` → `scripts/fetch_flood_display.py`), dissolved per zone so the EA tiles show no seams.
+    It is clipped to a box, the study bbox + 2 km (`config.FLOOD_DISPLAY_CLIP_M`), which is also the
+    map's pan limit, so the cut is never on screen. Every edge inside the box is the data's own. Zone 2,
+    whose extent includes Zone 3, is drawn light, with Zone 3 darker on top. Clicking a shape lists the
+    EA records the tools use at that point. The tools never read this extract.
   - *Listed buildings*: black diamonds, which don't clash with the red *constrained* verdict, shown
     within the study area + 100 m.
+  - *Verdict colours*: an Okabe–Ito based palette. The closest pair of fills is ΔE 26 in normal vision
+    and ΔE 16 or more under simulated deuteranopia, protanopia and tritanopia. *Mixed (homes differ)* is
+    a grey hatch with a grey outline, not a colour.
+  - *On the boundary – check*: a building holding a home within `NEAR_BOUNDARY_M` of a constraint edge
+    gets a dashed purple outline with a white casing, and the home's point gets a purple ring. The
+    legend shows the count. OS footprints merge terraces, so the whole terrace is outlined.
+  - The URL hash `#view=zoom/lat/lon` keeps or sets the view.
 - **Coordinate transform: OSTN15.** The `retrofit-db` image (`docker/db/Dockerfile`) adds the PROJ grid
   `uk_os_OSTN15_NTv2_OSGBtoETRS.tif` from cdn.proj.org, pinned by sha256. `src.to_wgs84()` runs an
   explicit PROJ pipeline: inverse BNG projection, OSTN15 NTv2 shift (OSGB36 to ETRS89, about 0.1 m),
@@ -131,14 +141,47 @@ step). It serves on 127.0.0.1 only, and there is no host option.
   - PVGIS cell centres are memoised. The request is unchanged; pyproj set-up costs 45 ms per thread.
   - GeoJSON layers are cached per server process, so restart `make web` after `make load`.
 
+### Near-boundary rule (`RULE:NEAR-BOUNDARY`)
+
+A home whose UPRN point is within `NEAR_BOUNDARY_M` (config.py, default **5 m, to be confirmed by the
+owner**, override with `RETROFIT_NEAR_BOUNDARY_M`) of the edge of a flood zone, conservation area or
+Article 4 area is reported as **"on the boundary – check"**. The report gives the distance and the side
+the data puts the home on, never a clean in/out. The UPRN point, the boundary data and the transform
+each carry metre-level error: switching to OSTN15 alone moved 2 homes 1.0 m out of Flood Zone 2.
+
+- **Tools**: `get_planning_constraints` returns `status: near_boundary`, or `applies` when another
+  designation of the same kind clearly applies, with a `near_boundary` list (id, distance, side). The
+  fact reads "On the boundary of … – check: 2.9 m from its edge (inside it in the data)" and cites the
+  record and `RULE:NEAR-BOUNDARY`. Flood edges are measured on the dissolved zone extents
+  (`src.flood_extent`), because EA records are tiles whose edges can be internal seams.
+- **Assessments** assume a boundary designation *may* apply, so verdicts stay cautious. For example, a
+  home 4.4 m outside the Jericho Article 4 area still gets "needs planning permission" for solar, with a
+  boundary-check fact and `boundary_check: ["article_4"]`.
+- **Panel**: a dashed "on the boundary – check" tag on the constraint row and on each affected measure
+  card. **Map**: dashed outline (see Map styling).
+- **AI answers**: the facts reach the model with their ids, and the answer prompt says to state them as
+  "on the boundary – check". Code drops any claim that cites a near-boundary record without saying
+  "boundary", so the answer can't state a clean in/out.
+- `make boundary-report` lists the affected homes before and after, by UPRN only, in
+  `data/reports/near_boundary.csv`. At 5 m that is 34 homes (36 rows): 30 at flood-zone edges, 2 at a
+  conservation-area edge and 3 at the Jericho Article 4 edge (some homes are near more than one). Of
+  these, 4 move from a clean "not in a flood zone" to a check. In the eval, only street question q028
+  is affected: two of its drafted Flood Zone 3 homes are now on the Zone 3 boundary.
+
 ### Public demo mode (synthetic EPC)
 
 `make web DEMO=1` (or `DEMO_SYNTHETIC_EPC=1 make web`) replaces every EPC attribute with synthetic
 values. **This is the only mode allowed for public screenshots and videos.**
 
-- Values are deterministic per UPRN (seeded from the UPRN's hash) and drawn from fixed RdSAP-style
-  vocabularies. They are never derived from the real certificate: `synthetic.epc_row` reads nothing.
-  The certificate id is `EPC:SYNTH-<uprn>`, with no register link.
+- Street-level proportions match the published `reports/epc_aggregates.csv`. For each street the
+  band groups, uninsulated solid and unfilled cavity walls, mains gas and heat pump heating, and flats
+  are dealt out in exactly the published counts, and SAP ratings are drawn within each band and nudged
+  to the published mean (within 1). A suppressed cell (`<5`) gets a synthetic count of 1–4, so a report
+  regenerated from synthetic data shows `<5` again. A test checks every street.
+- Which home gets which value depends only on a hash of its UPRN. The inputs are the published CSV and
+  the UPRN → street list, never the home's certificate. Values are deterministic per UPRN (for the
+  loaded set of homes). Other details (age band, windows, floor area) come from fixed RdSAP-style
+  vocabularies. The certificate id is `EPC:SYNTH-<uprn>`, with no register link.
 - Labelled *synthetic EPC data* in four places:
   - a banner on the map itself, so it appears in every frame;
   - the sidebar, and a badge and note in each home panel;

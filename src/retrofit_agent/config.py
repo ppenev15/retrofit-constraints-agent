@@ -24,6 +24,16 @@ DATABASE_URL = os.environ.get(
 BBOX_27700 = (449800.0, 205600.0, 451100.0, 207400.0)  # minx, miny, maxx, maxy
 SRID = 27700
 
+# Near-boundary rule: a home whose UPRN point is within this distance of the edge of a flood zone,
+# conservation area or Article 4 area is reported as "on the boundary - check" (with the distance),
+# never as a clean in/out. Default 5 m: TO BE CONFIRMED by the owner. Override: RETROFIT_NEAR_BOUNDARY_M.
+NEAR_BOUNDARY_M = float(os.environ.get("RETROFIT_NEAR_BOUNDARY_M", "5"))
+
+# Web map flood display (not used by the tools): EA flood zones fetched for the study bbox + 2.5 km and
+# clipped to the study bbox + 2 km, which is also the map's pan limit, so the cut is never on screen.
+FLOOD_DISPLAY_FETCH_M = 2500.0
+FLOOD_DISPLAY_CLIP_M = 2000.0
+
 # Streets in scope. Jericho CA: Walton St, Cardigan St, Canal St, Great Clarendon St.
 # Osney Town CA (Flood Zone 3): East St, Bridge St.
 STUDY_STREETS = [

@@ -6,9 +6,21 @@ Heuristic (non-legal) rules are marked kind="heuristic".
 """
 from __future__ import annotations
 
+from retrofit_agent.config import NEAR_BOUNDARY_M
+
 GPDO = "https://www.legislation.gov.uk/uksi/2015/596"
 
 RULES: dict[str, dict] = {
+    # Added 2026-12-03 at the owner's request (near-boundary rule); existing rule texts unchanged.
+    "NEAR-BOUNDARY": {
+        "kind": "heuristic",
+        "text": f"Mapped boundaries are approximate: the UPRN point, the boundary data and the coordinate "
+                f"transformation each carry metre-level error. A home within {NEAR_BOUNDARY_M:g} m of the edge of a "
+                f"flood zone, conservation area or Article 4 area is treated as on the boundary: whether the "
+                f"designation applies must be checked with the local planning authority (or the Environment "
+                f"Agency for flood zones), and assessments assume it may apply.",
+        "url": "https://www.gov.uk/guidance/flood-risk-and-coastal-change",
+    },
     "LBC": {
         "kind": "law",
         "text": "Works that affect the character of a listed building as a building of special architectural "

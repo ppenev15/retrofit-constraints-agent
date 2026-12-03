@@ -57,7 +57,7 @@ eval labels.
 
 ## Commands
 
-`make up | data | load | test | tools | demo | eval | eval-labels | eval-import | bench | bench-panel | aggregates | listed-report | web | proj-grid`
+`make up | data | load | test | tools | demo | eval | eval-labels | eval-import | bench | bench-panel | boundary-report | aggregates | listed-report | web | proj-grid`
 
 - Tests: `make test` (sets `RETROFIT_ALLOW_LLM=0`). DB-backed tests need `retrofit-db` up.
 - Web: `make web BUDGET=0.20` serves http://127.0.0.1:8765 (loopback only; no BUDGET means Ask the AI
@@ -89,6 +89,14 @@ eval labels.
   only, above that zoom-16 tiles are enlarged. The key goes in a header through the proxy. Live test:
   `RETROFIT_OS_LIVE=1` (4 tiles). The OS logo and terms link are not shown yet, and the OS Data Hub
   plan and API terms are not verified by hand.
+- Near-boundary rule (2026-12-03, owner request): `NEAR_BOUNDARY_M` in config.py, default 5 m, **to be
+  confirmed by the owner**. It gives status `near_boundary` plus `RULE:NEAR-BOUNDARY`, and assessments
+  assume the designation may apply. Code drops a claim that states a near-boundary record as a clean
+  in/out. `make boundary-report` (34 homes at 5 m). Eval q028 is affected (2 drafted FZ3 homes are now
+  near_boundary). The owner's labelling CSV was not changed.
+- Synthetic EPC matches the published street aggregates. The flood display uses a wider EA extract
+  clipped to the pan-limit box. The OS logo and links are shown; the link URLs still need the owner to
+  confirm them.
 - Reloading with OSTN15 moved 3 homes at flood-zone edges (2 now outside FZ2, 1 has a different FZ3
   record id). None is in the eval.
 - Eval: 32 questions, all `unchecked`. `data/eval/labelling.csv` has been exported for the owner.

@@ -58,3 +58,16 @@ def known_ids_from(tool_outputs: list[dict]) -> set[str]:
     for o in tool_outputs:
         ids.update(o.get("citations", {}).keys())
     return ids
+
+
+def near_boundary_ids(tool_outputs: list[dict]) -> set[str]:
+    """Record ids the tools reported as near_boundary (the home is within NEAR_BOUNDARY_M of the edge)."""
+    ids: set[str] = set()
+    for o in tool_outputs:
+        res = o.get("result")
+        if isinstance(res, dict):
+            for v in res.values():
+                if isinstance(v, dict):   # near entries exist with status near_boundary or applies
+                    ids.update(r["id"] for r in v.get("near_boundary", []) if "distance_m" in r
+                               or v.get("status") == "near_boundary")
+    return ids
