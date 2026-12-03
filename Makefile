@@ -1,6 +1,6 @@
 # Container: retrofit-db on 127.0.0.1:5433 (never planning-db / 5432).
 PY := uv run python
-.PHONY: up down download extract fetch load data test tools demo eval bench aggregates listed-report
+.PHONY: up down download extract fetch load data test tools demo eval eval-labels eval-import bench aggregates listed-report
 
 up:          ## start PostGIS (needs docker group or sudo)
 	docker compose up -d --wait
@@ -43,6 +43,12 @@ demo:        ## agent answer for example questions (falls back to tools-only wit
 
 eval:        ## run eval/questions.jsonl through the agent; grounding + label checks
 	$(PY) scripts/eval.py
+
+eval-labels: ## write data/eval/labelling.csv for labelling (FORCE=1 to overwrite)
+	$(PY) scripts/labelling.py export $(if $(FORCE),--force)
+
+eval-import: ## read the labelled CSV back into the eval files (validates; all-or-nothing)
+	$(PY) scripts/labelling.py import
 
 bench:       ## latency / tokens / cost per question and for a parallel area run
 	$(PY) scripts/bench.py

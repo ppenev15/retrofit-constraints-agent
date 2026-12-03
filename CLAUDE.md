@@ -1,0 +1,86 @@
+# CLAUDE.md: retrofit-constraints-agent
+
+Portfolio project: an LLM tool-use agent that answers, for homes on six streets in Jericho and Osney
+Town (Oxford), which retrofit measures suit a home (heat pump, solar PV, wall insulation) and which
+planning constraints apply (conservation area, Article 4, listed building, flood zone). Every claim
+cites a source record id. README.md has the architecture and measured costs; LABELLING.md covers the
+eval labels.
+
+## Hard rules (owner decisions, do not relax)
+
+- **Separate from ~/projects/planning-app**: no code or data from it.
+- **Docker**: never touch the `planning-db` container or port 5432. This project uses the container
+  `retrofit-db` on `127.0.0.1:5433`. The user is not in the docker group: ask them to run `make up`.
+- **Secrets**: `.env` holds `EPC_BEARER_TOKEN` and `OPENROUTER_API_KEY`. Never print or commit them.
+  Read them via `config.secret()`.
+- **git**: local only. No remote, no push. Commit only when asked.
+- **EPC data**: never commit EPC rows, addresses or postcodes. Only street-level aggregates
+  (`reports/epc_aggregates.csv`) are published.
+- **Public material** (README, examples, screenshots, write-ups, tests, comments): never pair an address
+  with EPC data or a verdict. Use UPRNs or street aggregates. In examples use synthetic addresses
+  ("7 Example Street"). `tests/test_no_epc_addresses.py` fails on any tracked or staged file containing an
+  EPC address or postcode. It has caught real addresses in comments and tests several times.
+- **LLM privacy**: homes go to the LLM by UPRN only, and no address or postcode ever leaves the
+  machine. `privacy.py` pseudonymizes questions and trims tool output, and `llm.check_outgoing`
+  refuses any request containing an EPC address or postcode. `tests/test_llm_privacy.py` covers this.
+- **PVGIS**: sends only the centre of the home's 100 m grid cell, at 1 kWp. Never send a home's
+  coordinates.
+- **Citations**: a constraint is never stated without its record id. A claim without a valid id is
+  dropped as "unsupported". Keep this strict.
+- **Spend**: the owner sets a budget for every step that makes LLM calls. Use `RETROFIT_BUDGET_USD` /
+  `--budget`. The key limit is $3. Show model prices before the first call on a new model.
+- **Rule texts** (`rules.py`): don't change them until the owner has labelled the eval.
+
+## Layout
+
+- `src/retrofit_agent/`
+  - `config.py`: paths, bbox, `STUDY_STREETS`, `study_street_of()`
+  - `tools.py`: tools over PostGIS + PVGIS; every fact carries cite ids
+  - `rules.py`: `RULE:` ids
+  - `grounding.py`: sentence checker, `missing_constraint_kinds`
+  - `agent.py`: extract → Haiku tool loop → Sonnet structured claims → validate/render, plus a fixed caveat
+  - `llm.py`: OpenRouter client with routing, caching, provider pin, budget, usage log
+  - `privacy.py`
+  - `pvgis.py`
+  - `listed_match.py`: parses NHLE entry names
+  - `labelling.py`: eval CSV export/import
+- `scripts/`: one per make target (`_common.py` handles redaction/display; output shows `<UPRN n>` unless
+  `--show-addresses`)
+- `sql/schema.sql`: schema `src`, view `src.home`
+- `data/`: gitignored (raw, extracts, EPC certs, caches, eval private files)
+- `logs/llm_usage.jsonl`: gitignored
+
+## Commands
+
+`make up | data | load | test | tools | demo | eval | eval-labels | eval-import | bench | aggregates | listed-report`
+
+- Tests: `make test` (sets `RETROFIT_ALLOW_LLM=0`). DB-backed tests need `retrofit-db` up.
+- `RETROFIT_LLM_CACHE=0` bypasses the local LLM result cache. Use it when measuring cost.
+
+## Current state (2026-12-03)
+
+- Data: 475 homes with EPCs (Walton 176, Great Clarendon 67, Cardigan 62, Canal 56, Bridge (Osney)
+  88, East 26). Hythe Bridge Street is excluded. There are 11 listed-home matches (NHLE 1047101, 1392942).
+- Agent pipeline: Haiku 5.5 runs extract and the tool loop. Sonnet 5.5 writes the final answer as
+  JSON-schema claims (it rejects a forced `tool_choice`). Code validates and renders the claims and
+  appends the fixed caveat.
+- Caching: the final call is uncached by default. `make bench` measures mode A (no cache) vs mode B
+  (pinned `anthropic` plus a cached system prompt). See the README section "Inference engineering"
+  for the numbers.
+- Demo: about $0.040 for the 3 example homes, 22 claims kept and 0 dropped.
+- Spend so far (log sums): about $0.157 + $0.043 + $0.044 + $0.293 (bench) + $0.040, roughly $0.58 of $3.
+- Eval: 32 questions, all `unchecked`. `data/eval/labelling.csv` has been exported for the owner.
+
+## Next steps
+
+1. **Owner labels the eval** in `data/eval/labelling.csv`, then runs `make eval-import`. Don't edit
+   labels yourself.
+2. After labelling: `make eval` (32 questions, about $0.02–0.03 each, so around $1). Confirm the budget
+   first, and use `RETROFIT_BUDGET_USD`. Report grounding_ok, constraint recall and suitability match
+   on checked labels only.
+3. Then any rule-text changes the owner asks for (`rules.py`), followed by a re-run of `make eval-labels`
+   with `FORCE=1` only if asked, since it overwrites the owner's CSV.
+4. Open items:
+   - Verify the EA flood-map and PVGIS licences by hand (DATA_LICENCES.md marks them as not verified).
+   - Decide whether area runs should use mode B by default.
+   - The second-line checker can still flag multi-sentence claims.

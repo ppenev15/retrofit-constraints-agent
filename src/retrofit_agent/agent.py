@@ -47,11 +47,10 @@ copied exactly (e.g. CA:44015795, EPC:0000-0000-0000-0000-0000, RULE:LBC, DS:flo
   record (CA:, A4:, NHLE:, FZ:), or the DS: id when the tool found none.
 - Article 4 records with "relevant_to_retrofit": false (e.g. the city-wide HMO direction) may be listed
   as constraints but must not be used to justify a retrofit verdict.
-- RULE: ids are summaries, not legal advice: add a caveat claim (citing the RULE ids used) that the
-  user should confirm with Oxford City Council.
+- Do not write caveats, disclaimers or "confirm with the council" advice: the app adds a fixed caveat.
 - If the home was not found or the question is out of scope, say so in one claim citing the DS: or
   UPRN: id you have; if you have no id at all, submit no claims.
-- Sections: "verdict" (one or two per measure), "constraints", "caveats". Keep it short."""
+- Sections: "verdict" (one or two per measure) and "constraints". Keep it short."""
 
 EXTRACT = """Extract the request as JSON with keys: "uprn" (integer or null), "street" (string or null),
 "measures" (subset of ["heat_pump","solar_pv","wall_insulation","constraints"]; all if unspecified).
@@ -62,10 +61,13 @@ CLAIMS_FORMAT = {"type": "json_schema", "json_schema": {"name": "answer", "stric
         "type": "array", "items": {
             "type": "object", "additionalProperties": False, "required": ["section", "text", "ids"],
             "properties": {
-                "section": {"type": "string", "enum": ["verdict", "constraints", "caveats"]},
+                "section": {"type": "string", "enum": ["verdict", "constraints"]},
                 "text": {"type": "string", "description": "one sentence, no ids"},
                 "ids": {"type": "array", "items": {"type": "string"}}}}}}}}}
-SECTIONS = {"verdict": "Verdict", "constraints": "Constraints", "caveats": "Caveats"}
+SECTIONS = {"verdict": "Verdict", "constraints": "Constraints"}
+# Appended by code to every answer; not a claim, so it carries no ids and is not written by the model.
+CAVEAT = ("These are rule summaries, not legal advice. "
+          "Confirm with the local planning authority before starting work.")
 
 
 @dataclass
@@ -112,9 +114,12 @@ def validate_claims(claims: list[dict], known: set[str]) -> tuple[list[dict], li
         ids = [str(i).strip().strip("[]") for i in (c.get("ids") or [])]
         good = list(dict.fromkeys(i for i in ids if i in known))
         bad = [i for i in ids if i not in known]
-        section = c.get("section") if c.get("section") in SECTIONS else "caveats"
+        section = c.get("section")
         claim = {"section": section, "text": text, "ids": good}
         if not text:
+            continue
+        if section not in SECTIONS:
+            unsupported.append({**claim, "ids": ids, "reason": f"unknown section {section!r}"})
             continue
         if not good:
             unsupported.append({**claim, "ids": ids, "reason": "no valid id" + (f" (unknown: {bad})" if bad else "")})
@@ -134,10 +139,15 @@ def render(claims: list[dict]) -> str:
         lines = [f"- {c['text']} " + " ".join(f"[{i}]" for i in c["ids"]) for c in claims if c["section"] == sec]
         if lines:
             out += [f"**{title}**", *lines, ""]
+    out += ["**Caveat**", CAVEAT]
     return "\n".join(out).strip()
 
 
-def answer(question: str, max_steps: int = 6) -> AgentRun:
+def answer(question: str, max_steps: int = 6, final_provider: str | None = None,
+           final_cache: bool = False) -> AgentRun:
+    """final_provider: pin the final (large-model) call to one OpenRouter provider, e.g. "anthropic".
+    final_cache: cache the final call's system prompt. Off by default: on single questions OpenRouter
+    routes across providers and the cache was never read (see README, Inference engineering)."""
     run = AgentRun(run_id=uuid.uuid4().hex[:12], question=question)
     run.question_sent = privacy.pseudonymize(question)  # a typed address becomes "UPRN <n>" locally
     run.intent = extract_intent(run.question_sent, run.run_id)
@@ -165,7 +175,7 @@ def answer(question: str, max_steps: int = 6) -> AgentRun:
     r = llm.complete("answer", [{"role": "system", "content": ANSWER_SYSTEM},
                                 {"role": "user", "content": f"{user}\n\nTool results:\n{evidence or '(none)'}"}],
                      response_format=CLAIMS_FORMAT, max_tokens=2000, run_id=run.run_id,
-                     prompt_cache="system")  # one-off call: cache the shared system prompt only
+                     prompt_cache="system" if final_cache else False, provider_pin=final_provider)
     try:
         text = (r.message.get("content") or "").strip().removeprefix("```json").removesuffix("```").strip()
         claims = json.loads(text).get("claims") or []
@@ -180,8 +190,18 @@ def answer(question: str, max_steps: int = 6) -> AgentRun:
 
 
 def run_area(street: str, question_template: str = "What retrofit options and planning constraints apply to {home}?",
-             max_workers: int = 6) -> list[AgentRun | Exception]:
-    """Answer the same question for every home on a street, in parallel (homes referred to by UPRN)."""
-    homes = search_homes(street=street, limit=500)["result"]["homes"]
+             max_workers: int = 6, limit: int | None = None, final_provider: str | None = None,
+             final_cache: bool = False) -> list[AgentRun | Exception]:
+    """Answer the same question for every home on a street, in parallel (homes referred to by UPRN).
+
+    With final_cache, the first home runs alone so its final call writes the cached system prompt
+    before the parallel calls try to read it (pin final_provider too, or reads land elsewhere)."""
+    homes = search_homes(street=street, limit=limit or 500)["result"]["homes"]
     qs = [question_template.format(home=f"UPRN {h['uprn']}") for h in homes]
-    return llm.map_parallel(answer, qs, max_workers=max_workers)
+
+    def one(q):
+        return answer(q, final_provider=final_provider, final_cache=final_cache)
+    if final_cache and qs:
+        first = llm.map_parallel(one, qs[:1], max_workers=1)
+        return first + llm.map_parallel(one, qs[1:], max_workers=max_workers)
+    return llm.map_parallel(one, qs, max_workers=max_workers)

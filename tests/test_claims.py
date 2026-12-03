@@ -11,7 +11,7 @@ def test_valid_claim_kept_and_rendered():
     assert kept == [{"section": "constraints", "text": "The home is in a conservation area.", "ids": ["CA:1"]}]
     assert not unsup and not stripped
     text = render(kept)
-    assert text == "**Constraints**\n- The home is in a conservation area. [CA:1]"
+    assert text.startswith("**Constraints**\n- The home is in a conservation area. [CA:1]\n\n**Caveat**\n")
     assert grounding.check(text, KNOWN) == []
 
 
@@ -53,3 +53,45 @@ def test_cache_breakpoints_system_only():
     msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "q"}]
     out = llm._cache_breakpoints(msgs, last=False)
     assert isinstance(out[0]["content"], list) and out[1]["content"] == "q"
+
+
+def test_fixed_caveat_and_no_caveats_section():
+    from retrofit_agent.agent import CAVEAT, CLAIMS_FORMAT
+    sections = CLAIMS_FORMAT["json_schema"]["schema"]["properties"]["claims"]["items"]["properties"]["section"]
+    assert sections["enum"] == ["verdict", "constraints"]
+    kept, unsup, _ = validate_claims(
+        [{"section": "caveats", "text": "Confirm with the council.", "ids": ["RULE:LBC"]}], KNOWN)
+    assert not kept and unsup[0]["reason"] == "unknown section 'caveats'"
+    assert render([]).endswith(CAVEAT)
+    assert CAVEAT == ("These are rule summaries, not legal advice. "
+                      "Confirm with the local planning authority before starting work.")
+    assert grounding.check(render([]), KNOWN) == []
+
+
+def test_provider_pin_and_budget(monkeypatch, tmp_path):
+    sent = {}
+
+    class FakeHTTP:
+        def post(self, url, json):
+            sent.update(json)
+            import httpx
+            body = {"choices": [{"message": {"role": "assistant", "content": "{}"}}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.3}}
+            return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+    p = llm.OpenRouter.__new__(llm.OpenRouter)
+    p._http = FakeHTTP()
+    monkeypatch.setattr(llm, "provider", lambda: p)
+    monkeypatch.setattr(llm, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(llm, "USAGE_LOG", tmp_path / "u.jsonl")
+    llm.set_budget(0.5)
+    try:
+        llm.complete("answer", [{"role": "system", "content": "s"}, {"role": "user", "content": "q1"}],
+                     provider_pin="anthropic", prompt_cache=False)
+        assert sent["provider"] == {"order": ["anthropic"], "allow_fallbacks": False}
+        assert sent["messages"][0]["content"] == "s"  # prompt_cache=False: no breakpoints
+        llm.complete("answer", [{"role": "user", "content": "q2"}])  # spent 0.6 >= 0.5 after this
+        import pytest
+        with pytest.raises(llm.BudgetExceeded):
+            llm.complete("answer", [{"role": "user", "content": "q3"}])
+    finally:
+        llm.set_budget(None)

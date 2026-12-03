@@ -7,7 +7,9 @@ An LLM tool-use agent that answers, for homes on six streets in Jericho and Osne
 
 **Every claim cites a source record id**, such as `[CA:44015795]`, `[NHLE:1047101]` or
 `[FZ:Flood_Zones_2_3_Rivers_and_Sea.116654]`. The model returns its answer as structured claims
-(`{"section", "text", "ids"}`, a strict JSON schema). Code then checks every claim, with no LLM involved:
+(`{"section": "verdict"|"constraints", "text", "ids"}`, a strict JSON schema), and code appends one fixed
+caveat to every answer: "These are rule summaries, not legal advice. Confirm with the local planning
+authority before starting work." Code then checks every claim, with no LLM involved:
 - Each id must have been returned by a tool in this run. Unknown ids are stripped.
 - A claim that mentions a constraint must cite a record of that kind.
 - A claim left with no valid id is dropped and listed as **unsupported**.
@@ -31,11 +33,10 @@ question ─► (local) address → UPRN ─► small model: extract ─► smal
   - model routing: `extract` and `loop` → small (`anthropic/claude-haiku-5.5`), `answer` → large
     (`anthropic/claude-sonnet-5.5`)
   - an on-disk result cache
-  - Anthropic prompt caching: on the system prompt and the latest message in the tool loop, and on the
-    system prompt only for the one-off final answer. Measured on 3 homes: the small model's loop reads
-    ~1.2–1.3k cached tokens per step. OpenRouter routed the final calls across providers (Google, Azure),
-    and only 1 of 6 has read the cached system prompt, so there caching costs ~$0.0005 per call more than
-    it saves unless the provider is pinned.
+  - Anthropic prompt caching in the small-model tool loop (system prompt + latest message). The final
+    call is uncached by default. Area runs can pin one provider and cache its system prompt
+    (`make bench`). See [Inference engineering](#inference-engineering).
+  - an optional spend cap per process (`RETROFIT_BUDGET_USD`, or `llm.set_budget`)
   - parallel area runs
   - logging to `logs/llm_usage.jsonl`: tokens, cache-read and cache-write tokens, the OpenRouter generation id,
     and cost. Cost is OpenRouter's own per-request `usage.cost`, never a local price table.
@@ -58,8 +59,75 @@ make up                           # PostGIS container retrofit-db on 127.0.0.1:5
 make data                         # download → extract → fetch constraints + EPC → load
 make test                         # unit + tool tests (no LLM)
 make tools                        # every tool on 3 example homes (no LLM)
-make demo | make eval | make bench
+make demo | make eval | make bench   # LLM; RETROFIT_BUDGET_USD caps spend
+make eval-labels                  # labelling CSV for the owner (see LABELLING.md)
+make eval-import                  # read the labelled CSV back
 ```
+
+## Inference engineering
+
+All figures are measured. Costs are OpenRouter's per-request `usage.cost` from `logs/llm_usage.jsonl`.
+Prices are Haiku 5.5 at $0.10 in / $0.50 out and Sonnet 5.5 at $2 in / $10 out per million tokens.
+Cache writes cost 1.25× input and cache reads 0.1× input.
+
+### Cost per question (`make demo`, the same 3 homes)
+
+| step | pipeline | solar | heat pump + flood | walls + listed | total | citation result |
+|---|---|---|---|---|---|---|
+| 0 | Sonnet runs the tool loop, full tool output, free-text answer, regex checker + 1 repair | $0.0562 | $0.0448 | $0.0558 | **$0.157** | 1 of 3 answers failed the checker |
+| 1 | Haiku tool loop, trimmed tool output, Sonnet structured claims, caching everywhere | $0.0147 | $0.0127 | $0.0161 | **$0.044** | 24 claims kept, 0 dropped |
+| 2 | same, final call caches its system prompt only | $0.0150 | $0.0138 | $0.0154 | **$0.044** | 3 caveat claims dropped (they named a constraint) |
+| 3 | final call uncached; code appends a fixed caveat | $0.0135 | $0.0123 | $0.0140 | **$0.040** | 22 claims kept, 0 dropped, checker clean |
+
+How step 0 → 1 cut cost by 73%:
+- **Smaller tool output.** Source metadata (names, URLs, licences) stays local. The model gets `result`
+  + `facts` with ids: about 24k → 7k characters for all five tools on one home. Prompt tokens per
+  question fell from 13.8k–18.5k to 7.0k–7.8k.
+- **Small model for the tool loop.** Haiku picked the same tools as Sonnet on all three questions.
+  Sonnet now makes one call per question, for the final answer. That call is about 95% of the cost of
+  a question, and its output tokens are the largest part.
+- **No repair round.** Structured claims are checked by code, and unsupported claims are dropped
+  instead of re-asking the model.
+
+### Prompt caching
+
+**Tool loop (Haiku).** Each step reads the cached system prompt, tools and conversation so far
+(1.2k–1.3k tokens). On the 3 demo questions: 6,071 tokens written and 7,585 read, saving about $0.0005
+in total. The saving is small, but positive. On single questions, these are now the only cache
+writes (the final call writes none).
+
+**Final call (Sonnet), single questions.** The shared prefix is the system prompt plus the answer
+schema, about 920–950 tokens. One write costs an extra $0.00046, and each read saves $0.00175. A read
+needs the same provider within the cache lifetime, but OpenRouter routed the final calls across
+**Google, Azure, Anthropic and Claude Platform on AWS**. The cache isn't shared between them (and
+two Google calls in a row also missed). Only 1 of 6 final calls read the cache, so caching cost more
+than it saved. **It is off by default.**
+
+**Final call, area run** (`make bench`: East Street, the first 8 homes per mode, all real calls):
+
+| mode | homes | final-call cost | total | per home | cache reads | wall time |
+|---|---|---|---|---|---|---|
+| A: no cache, any provider | 8 | $0.1505 | $0.1556 | $0.0194 | 0 | 23.4 s |
+| B: pinned `anthropic` + cached system prompt | 8 | $0.1356 | $0.1376 | $0.0172 | 7 of 7 (6,433 tokens) | 30.7 s |
+
+**Where caching pays:** many final calls with the same system prompt, **on one pinned provider**, within
+the cache lifetime. That's an area run, not single questions. The first read pays back the write
+(0.26 reads needed to break even), and each further home saves about $0.0017, about 9% of its cost.
+For the whole East Street run (26 homes) that's about $0.50 → $0.46. Mode B is slower, because the first home runs
+alone to write the cache before the parallel run starts. Pinning also removes fallback: if Anthropic
+is down, the run fails instead of rerouting.
+
+### Provider routing and cost accounting
+
+- **Cache reuse depends on routing.** Without a pin, consecutive identical prefixes landed on different
+  providers. Caching only helps if the provider is pinned (`provider: {order: [...], allow_fallbacks:
+  false}`).
+- **The key's spend counter lags.** Right after the first demo, `GET /api/v1/key` showed $0.106
+  against a $0.157 sum of `usage.cost`. Minutes later it showed exactly $0.1569281, which matched
+  `GET /api/v1/generation` for every request. The same lag happened after later runs. Reconcile with
+  the log, which stores each generation id, not with the key counter.
+- **Measuring needs real calls.** The local result cache returns earlier responses for free.
+  `RETROFIT_LLM_CACHE=0` bypasses it (`make bench` always does).
 
 ## Public material: UPRNs or aggregates only
 

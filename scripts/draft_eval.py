@@ -14,21 +14,10 @@ import random
 import psycopg
 
 from retrofit_agent.config import DATA, DATABASE_URL, ROOT
-from retrofit_agent.tools import (assess_heat_pump, assess_solar_pv, assess_wall_insulation,
-                                  get_planning_constraints)
+from retrofit_agent.labelling import constraint_expectation
+from retrofit_agent.tools import assess_heat_pump, assess_solar_pv, assess_wall_insulation
 
 random.seed(7)
-
-
-def constraint_expectation(uprn: int) -> dict:
-    r = get_planning_constraints(uprn)["result"]
-    exp = {}
-    for k in ("conservation_area", "article_4", "listed_building", "flood_zone"):
-        v = r[k]
-        exp[k] = {"status": v["status"], "ids": [x["id"] for x in v.get("records", [])]}
-        if k == "flood_zone":
-            exp[k]["zone"] = v["zone"]
-    return exp
 
 
 def pick_uprns() -> dict[str, list[int]]:

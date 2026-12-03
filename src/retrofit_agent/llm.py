@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -63,6 +64,7 @@ class LLMResult:
     cached: bool
     latency_s: float
     generation_id: str | None = None
+    upstream: str | None = None          # provider OpenRouter routed to (e.g. "Google", "Anthropic")
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
 
@@ -72,7 +74,7 @@ class Provider(Protocol):
 
     def chat(self, model: str, messages: list[dict], tools: list[dict] | None,
              temperature: float, max_tokens: int, response_format: dict | None = None,
-             cache: bool = False) -> dict: ...
+             cache: bool | str = False, provider_pin: str | None = None) -> dict: ...
 
 
 class OpenRouter:
@@ -89,7 +91,8 @@ class OpenRouter:
             "X-Title": "retrofit-constraints-agent",
         })
 
-    def chat(self, model, messages, tools, temperature, max_tokens, response_format=None, cache=False) -> dict:
+    def chat(self, model, messages, tools, temperature, max_tokens, response_format=None, cache=False,
+             provider_pin=None) -> dict:
         if cache and model.startswith("anthropic/"):
             messages = _cache_breakpoints(messages, last=cache != "system")
         body: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature,
@@ -98,6 +101,8 @@ class OpenRouter:
             body["tools"] = tools
         if response_format:  # structured output (JSON schema)
             body["response_format"] = response_format
+        if provider_pin:  # one upstream provider, no fallback: prompt cache reads only work per provider
+            body["provider"] = {"order": [provider_pin], "allow_fallbacks": False}
         for attempt in range(4):
             r = self._http.post(self.URL, json=body)
             if r.status_code in (429, 502, 503):
@@ -142,10 +147,12 @@ def _cache_key(model: str, messages: list[dict], tools, temperature: float, max_
 def complete(role: str, messages: list[dict], tools: list[dict] | None = None,
              temperature: float = 0.0, max_tokens: int = 1500, run_id: str | None = None,
              use_cache: bool = True, response_format: dict | None = None,
-             prompt_cache: bool | str = True) -> LLMResult:
+             prompt_cache: bool | str = True, provider_pin: str | None = None) -> LLMResult:
     """role: 'extract' / 'loop' (small model) or 'answer' (large model).
     prompt_cache: True (system + latest message), "system" (system prompt only) or False.
-    RETROFIT_LLM_CACHE=0 bypasses the local result cache (still writes it), e.g. to measure cost."""
+    provider_pin: OpenRouter provider slug (e.g. "anthropic") to route this call to, without fallback.
+    RETROFIT_LLM_CACHE=0 bypasses the local result cache (still writes it), e.g. to measure cost.
+    A spend budget (set_budget) is checked before every billed call."""
     use_cache = use_cache and os.environ.get("RETROFIT_LLM_CACHE") != "0"
     model = MODELS[role]
     key = _cache_key(model, messages, tools, temperature, max_tokens, response_format)
@@ -155,9 +162,11 @@ def complete(role: str, messages: list[dict], tools: list[dict] | None = None,
         raw, cached = json.loads(path.read_text()), True
     else:
         p = provider()                      # raises LLMUnavailable first when there is no key
+        _check_budget()
         check_outgoing(messages, tools)     # raises PrivacyViolation; nothing is sent
         raw, cached = p.chat(model, messages, tools, temperature, max_tokens,
-                             response_format=response_format, cache=prompt_cache), False
+                             response_format=response_format, cache=prompt_cache,
+                             provider_pin=provider_pin), False
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(raw))
     usage = raw.get("usage") or {}
@@ -165,14 +174,40 @@ def complete(role: str, messages: list[dict], tools: list[dict] | None = None,
         message=raw["choices"][0]["message"], model=raw.get("model", model),
         prompt_tokens=usage.get("prompt_tokens", 0), completion_tokens=usage.get("completion_tokens", 0),
         cost_usd=usage.get("cost"), cached=cached, latency_s=round(time.time() - t0, 3),
-        generation_id=raw.get("id"),
+        generation_id=raw.get("id"), upstream=raw.get("provider"),
         cache_read_tokens=(usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0,
         cache_write_tokens=(usage.get("prompt_tokens_details") or {}).get("cache_write_tokens") or 0)
     _log(role, res, run_id)
     return res
 
 
+class BudgetExceeded(RuntimeError):
+    pass
+
+
+# RETROFIT_BUDGET_USD sets a per-process spend cap (e.g. for make demo); set_budget() overrides it.
+_budget: dict = {"limit": float(os.environ["RETROFIT_BUDGET_USD"]) if os.environ.get("RETROFIT_BUDGET_USD")
+                 else None, "spent": 0.0}
+_budget_lock = threading.Lock()
+
+
+def set_budget(usd: float | None) -> None:
+    """Refuse further billed calls in this process once `usd` has been spent (per usage.cost).
+    Parallel calls already in flight can overshoot by one call each."""
+    with _budget_lock:
+        _budget.update(limit=usd, spent=0.0)
+
+
+def _check_budget() -> None:
+    with _budget_lock:
+        if _budget["limit"] is not None and _budget["spent"] >= _budget["limit"]:
+            raise BudgetExceeded(f"spend budget ${_budget['limit']} reached (${_budget['spent']:.4f}); not sent")
+
+
 def _log(role: str, r: LLMResult, run_id: str | None) -> None:
+    if not r.cached:
+        with _budget_lock:
+            _budget["spent"] += r.cost_usd or 0.0
     USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
     with open(USAGE_LOG, "a") as f:
         f.write(json.dumps({"ts": time.time(), "run_id": run_id, "role": role, "model": r.model,
@@ -180,7 +215,8 @@ def _log(role: str, r: LLMResult, run_id: str | None) -> None:
                             "cache_read_tokens": 0 if r.cached else r.cache_read_tokens,
                             "cache_write_tokens": 0 if r.cached else r.cache_write_tokens,
                             "cost_usd": 0.0 if r.cached else r.cost_usd, "cached": r.cached,
-                            "generation_id": r.generation_id, "latency_s": r.latency_s}) + "\n")
+                            "generation_id": r.generation_id, "upstream": r.upstream,
+                            "latency_s": r.latency_s}) + "\n")
 
 
 def map_parallel(fn, items: list, max_workers: int = 6) -> list:
