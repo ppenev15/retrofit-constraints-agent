@@ -4,7 +4,9 @@ name: retrofit-constraints-agent
 
 services:
   db:
-    image: postgis/postgis:16-3.4
+    # postgis/postgis:16-3.4 + the OSTN15 grid (docker/db/Dockerfile)
+    build: docker/db
+    image: retrofit-db:16-3.4-ostn15
     container_name: retrofit-db
     environment:
       POSTGRES_DB: retrofit

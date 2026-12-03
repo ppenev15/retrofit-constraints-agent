@@ -10,7 +10,8 @@ eval labels.
 
 - **Separate from ~/projects/planning-app**: no code or data from it.
 - **Docker**: never touch the `planning-db` container or port 5432. This project uses the container
-  `retrofit-db` on `127.0.0.1:5433`. The user is not in the docker group: ask them to run `make up`.
+  `retrofit-db` on `127.0.0.1:5433`, built from `docker/db/Dockerfile` (PostGIS + OSTN15 grid). The user
+  is not in the docker group: ask them to run `make up`.
 - **Secrets**: `.env` holds `EPC_BEARER_TOKEN` and `OPENROUTER_API_KEY`. Never print or commit them.
   Read them via `config.secret()`.
 - **git**: local only. No remote, no push. Commit only when asked.
@@ -44,20 +45,25 @@ eval labels.
   - `pvgis.py`
   - `listed_match.py`: parses NHLE entry names
   - `labelling.py`: eval CSV export/import
+  - `db.py`: one reused autocommit connection per thread (tools + web)
+  - `synthetic.py`: public demo mode (`DEMO_SYNTHETIC_EPC=1`), synthetic EPC per UPRN
   - `web/app.py` + `web/static/`: local map (FastAPI + MapLibre, no build step); see README "Web map"
 - `scripts/`: one per make target (`_common.py` handles redaction/display; output shows `<UPRN n>` unless
   `--show-addresses`)
-- `sql/schema.sql`: schema `src`, view `src.home`
+- `sql/schema.sql`: schema `src`; materialised views `src.home`, `src.study_area`, `src.flood_zone_display`
+  (refreshed by `make load`); `src.to_wgs84()` (OSTN15 pipeline, errors without the grid)
 - `data/`: gitignored (raw, extracts, EPC certs, caches, eval private files)
 - `logs/llm_usage.jsonl`: gitignored
 
 ## Commands
 
-`make up | data | load | test | tools | demo | eval | eval-labels | eval-import | bench | aggregates | listed-report | web`
+`make up | data | load | test | tools | demo | eval | eval-labels | eval-import | bench | bench-panel | aggregates | listed-report | web | proj-grid`
 
 - Tests: `make test` (sets `RETROFIT_ALLOW_LLM=0`). DB-backed tests need `retrofit-db` up.
 - Web: `make web BUDGET=0.20` serves http://127.0.0.1:8765 (loopback only; no BUDGET means Ask the AI
   is off). Live API test: `RETROFIT_WEB_LIVE=1 uv run pytest tests/test_web.py -k live` (about $0.014).
+- Public demo: `make web DEMO=1` (synthetic EPC). This is the only mode for public screenshots/videos.
+  Live check: `RETROFIT_WEB_LIVE=1 uv run pytest tests/test_synthetic.py -k live` (about $0.011).
 - `RETROFIT_LLM_CACHE=0` bypasses the local LLM result cache. Use it when measuring cost.
 
 ## Current state (2026-12-03)
@@ -72,10 +78,16 @@ eval labels.
   for the numbers.
 - Demo: about $0.040 for the 3 example homes, 22 claims kept and 0 dropped.
 - Spend so far (log sums): about $0.157 + $0.043 + $0.044 + $0.293 (bench) + $0.040 + $0.014 (web live
-  test), roughly $0.59 of $3.
-- Web map: added 2026-12-03 (FastAPI + MapLibre 5.24.1 from unpkg with SRI). The transform is EPSG:1314
-  Helmert (no OSTN15 grid in the container). OS_API_KEY is not set yet, so the OS basemap is untested
-  live.
+  test) + $0.011 (synthetic live test), roughly $0.60 of $3.
+- Web map: added 2026-12-03 (FastAPI + MapLibre 5.24.1 from unpkg with SRI). Fixes on 2026-12-03:
+  - Transform is OSTN15 (grid in the image).
+  - Public demo mode with synthetic EPC.
+  - Panel median 744 → 44 ms.
+  - Styling: dissolved and clipped flood zones, study-area outline, listed buildings as black diamonds
+    within 100 m, opens on the study streets.
+  OS_API_KEY is not set yet, so the OS basemap is untested live.
+- Reloading with OSTN15 moved 3 homes at flood-zone edges (2 now outside FZ2, 1 has a different FZ3
+  record id). None is in the eval.
 - Eval: 32 questions, all `unchecked`. `data/eval/labelling.csv` has been exported for the owner.
 
 ## Next steps

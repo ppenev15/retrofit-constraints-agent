@@ -13,10 +13,14 @@ Served on 127.0.0.1 only (see `serve`). Endpoints:
   POST /api/ask                    runs the agent for one UPRN (rate-limited, budgeted)
   GET  /tiles/os/{z}/{x}/{y}.png   OS Maps API proxy (only when OS_API_KEY is set; key stays server-side)
 
-Coordinate transform: geometries are stored in EPSG:27700 and sent as EPSG:4326 via PostGIS
-ST_Transform. The container's PROJ 7.2.1 has no OSTN15 grid (network off), so it uses
-EPSG:1314 "OSGB36 to WGS 84 (6)", a 7-parameter Helmert transformation (about 2 m accuracy), not
-OSTN15 (about 0.1 m). TRANSFORM_NOTE below is shown in the attribution panel.
+Coordinate transform: geometries are stored in EPSG:27700 and sent as EPSG:4326 through
+src.to_wgs84 (sql/schema.sql): an explicit PROJ pipeline with the OSTN15 grid, which the retrofit-db
+image ships (docker/db/Dockerfile). Without the grid the query fails; it never falls back to the
+EPSG:1314 Helmert (about 2 m). TRANSFORM_NOTE below is shown in the attribution panel.
+
+Public demo mode (DEMO_SYNTHETIC_EPC=1, see synthetic.py): every EPC attribute is synthetic and
+labelled as such in /api/config, /api/home, /api/ask and the UI; address search and show_addresses
+are refused.
 
 Privacy:
 - Ask the AI sends only a fixed question template with the UPRN. The browser cannot send free text
@@ -41,23 +45,23 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from retrofit_agent import agent, llm, privacy, pvgis, tools
-from retrofit_agent.config import BBOX_27700, DATABASE_URL, secret
+from retrofit_agent import agent, llm, privacy, synthetic, tools
+from retrofit_agent.config import BBOX_27700, secret
+from retrofit_agent.db import connect as _conn
 from retrofit_agent.rules import RULES, rule_citation
 
 HOST = "127.0.0.1"   # never bind anything else: EPC data and a paid LLM key sit behind this server
 STATIC = Path(__file__).parent / "static"
 
-TRANSFORM_NOTE = ("EPSG:27700 to EPSG:4326 by PostGIS ST_Transform (PROJ 7.2.1, no OSTN15 grid): "
-                  "EPSG:1314 OSGB36 to WGS 84 (6), 7-parameter Helmert, about 2 m accuracy.")
+TRANSFORM_NOTE = ("EPSG:27700 to EPSG:4326 in PostGIS with OSTN15 (PROJ grid uk_os_OSTN15_NTv2_OSGBtoETRS.tif, "
+                  "BSD-2-Clause, derived from Ordnance Survey data): OSGB36 to ETRS89 by the OSTN15 NTv2 grid, "
+                  "about 0.1 m; ETRS89 taken as WGS 84 (EPSG:1149), as in EPSG 'OSGB36 to WGS 84 (9)'.")
 
 MEASURES = {"heat_pump": tools.assess_heat_pump, "solar_pv": tools.assess_solar_pv,
             "wall_insulation": tools.assess_wall_insulation}
@@ -69,11 +73,14 @@ ASK_TEMPLATES = {
 }
 
 # GeoJSON layers. Every feature carries "cite": the id the tools cite for that record.
-_GJ = "ST_AsGeoJSON(ST_Transform({g}, 4326), 6)::json"
-# Flood zones run far outside the study area: the layer is clipped to the bbox plus 300 m (display only;
-# /api/cite returns the full record geometry).
-_CLIP = "ST_ClipByBox2D(geom, ST_Expand(ST_MakeEnvelope(%(minx)s, %(miny)s, %(maxx)s, %(maxy)s, 27700), 300))"
+# Display layers without a source record (study_area) or merging several (flood_zones) carry no "cite";
+# flood shapes list their EA records in "records".
+_GJ = "ST_AsGeoJSON(src.to_wgs84({g}), 7)::json"
+_STUDY = "(SELECT ST_Union(geom) FROM src.study_area)"
+LISTED_SHOWN_M = 100   # listed buildings shown within the study area + 100 m
 LAYERS: dict[str, str] = {
+    "study_area": f"""
+        SELECT area, name, {_GJ.format(g='geom')} AS geometry FROM src.study_area ORDER BY area""",
     "buildings": f"""
         SELECT b.id, 'OSB:' || b.id AS cite, coalesce(n.homes, 0) AS homes,
                {_GJ.format(g='b.geom')} AS geometry
@@ -93,11 +100,13 @@ LAYERS: dict[str, str] = {
     "listed_buildings": f"""
         SELECT list_entry, 'NHLE:' || list_entry AS cite, name, grade, list_date::text AS listed,
                {_GJ.format(g='geom_point')} AS geometry
-        FROM src.listed_building WHERE geom_point IS NOT NULL""",
+        FROM src.listed_building
+        WHERE geom_point IS NOT NULL AND ST_DWithin(geom_point, {_STUDY}, {LISTED_SHOWN_M})""",
+    # Dissolved and clipped to the study area + 200 m in src.flood_zone_display (display only;
+    # /api/cite returns each EA record's full geometry).
     "flood_zones": f"""
-        SELECT id, 'FZ:' || id AS cite, flood_zone AS zone, flood_source,
-               {_GJ.format(g=_CLIP)} AS geometry
-        FROM src.flood_zone ORDER BY flood_zone""",
+        SELECT zone, array_to_string(records, ',') AS records, {_GJ.format(g='geom')} AS geometry
+        FROM src.flood_zone_display ORDER BY zone""",
     "uprn_points": f"""
         SELECT u.uprn::text AS uprn, 'UPRN:' || u.uprn AS cite, (h.uprn IS NOT NULL) AS home,
                {_GJ.format(g='u.geom')} AS geometry
@@ -105,9 +114,9 @@ LAYERS: dict[str, str] = {
         WHERE u.geom && ST_MakeEnvelope(%(minx)s, %(miny)s, %(maxx)s, %(maxy)s, 27700)""",
 }
 
-_W, _S = pvgis._TO_WGS84.transform(BBOX_27700[0], BBOX_27700[1])
-_E, _N = pvgis._TO_WGS84.transform(BBOX_27700[2], BBOX_27700[3])
-BOUNDS_4326 = [[round(_W, 5), round(_S, 5)], [round(_E, 5), round(_N, 5)]]  # initial view only
+# Initial view: the study streets (study area outlines + 40 m).
+BOUNDS_SQL = """SELECT ST_XMin(b) AS w, ST_YMin(b) AS s, ST_XMax(b) AS e, ST_YMax(b) AS n
+                FROM (SELECT ST_Extent(src.to_wgs84(ST_Buffer(geom, 40)))::box2d AS b FROM src.study_area) x"""
 
 OS_TILE_URL = "https://api.os.uk/maps/raster/v1/zxy/Light_3857/{z}/{x}/{y}.png"
 
@@ -123,10 +132,6 @@ class Settings:
     llm_enabled: bool | None = None       # None: key present and RETROFIT_ALLOW_LLM != "0"
     os_api_key: str | None = None         # None: read OS_API_KEY from .env
     precompute_verdicts: bool = True
-
-
-def _conn() -> psycopg.Connection:
-    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
 
 
 def _feature_collection(rows: list[dict]) -> dict:
@@ -253,6 +258,9 @@ class AskIn(BaseModel):
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     s = settings or Settings()
+    synth = synthetic.enabled()
+    if synth and s.show_addresses:
+        raise ValueError("show_addresses is refused in synthetic EPC demo mode (DEMO_SYNTHETIC_EPC=1)")
     if s.budget_usd is not None:
         llm.set_budget(s.budget_usd)
     llm_enabled = s.llm_enabled if s.llm_enabled is not None else (
@@ -270,6 +278,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="retrofit-constraints-agent map", docs_url=None, redoc_url=None, openapi_url=None,
                   lifespan=lifespan)
     app.state.settings, app.state.verdicts, app.state.guard = s, verdicts, guard
+    app.state.synthetic_epc = synth
+    layer_cache: dict[str, dict] = {}   # layers are static per load; restart the server after make load
     # Host header check: blocks DNS-rebinding pages from reaching this server through a browser.
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=s.allowed_hosts)
 
@@ -298,7 +308,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "llm": {"enabled": llm_enabled, "budget_usd": s.budget_usd,
                         "spent_usd": round(llm._budget["spent"], 6), "models": llm.MODELS,
                         "rate": guard.state()},
-                "measures": list(MEASURES), "transform": TRANSFORM_NOTE, "bounds": BOUNDS_4326}
+                "measures": list(MEASURES), "transform": TRANSFORM_NOTE, "bounds": bounds(),
+                "synthetic_epc": synth, "synthetic_notice": synthetic.NOTICE if synth else None}
+
+    def bounds() -> list[list[float]]:
+        if "bounds" not in layer_cache:
+            with _conn() as c:
+                b = c.execute(BOUNDS_SQL).fetchone()
+            layer_cache["bounds"] = [[round(b["w"], 5), round(b["s"], 5)], [round(b["e"], 5), round(b["n"], 5)]]
+        return layer_cache["bounds"]
 
     @app.get("/api/sources")
     def sources():
@@ -316,6 +334,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if d["dataset"] == "flood-zone":
                 note = "licence not verified by hand (DATA_LICENCES.md)"
             if d["dataset"] == "epc-domestic":
+                if synth:
+                    out.append({"name": "Synthetic EPC data (public demo mode)",
+                                "licence": "generated per UPRN by this project (synthetic.py); not real certificates",
+                                "url": "https://get-energy-performance-data.communities.gov.uk",
+                                "note": "the real EPC register data is not used for any EPC value in this mode"})
+                    continue
                 note = ("address fields: © Ordnance Survey and Royal Mail Group Limited, all rights reserved"
                         if s.show_addresses else "addresses not shown")
             out.append({"name": f"{d['publisher']} [{d['dataset']}]", "licence": d["licence"],
@@ -326,6 +350,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                  "note": "licence not verified by hand (DATA_LICENCES.md)"},
                 {"name": "Rule summaries (RULE: ids)", "licence": "project text; links to legislation.gov.uk (OGL)",
                  "url": "https://www.legislation.gov.uk/"},
+                {"name": "PROJ grid uk_os_OSTN15_NTv2_OSGBtoETRS.tif (OSTN15, coordinate transform)",
+                 "licence": "BSD-2-Clause; derived from work by Ordnance Survey",
+                 "url": "https://cdn.proj.org/uk_os_OSTN15_NTv2_OSGBtoETRS.tif"},
                 {"name": "MapLibre GL JS 5.24.1", "licence": "BSD-3-Clause",
                  "url": "https://github.com/maplibre/maplibre-gl-js"}]
         return {"sources": out, "transform": TRANSFORM_NOTE}
@@ -336,11 +363,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def layer(name: str):
         if name not in LAYERS:
             raise HTTPException(404, "unknown layer")
-        minx, miny, maxx, maxy = BBOX_27700
-        args = {"retrofit_pd": sorted(tools.RETROFIT_PD_CODES), "minx": minx, "miny": miny, "maxx": maxx, "maxy": maxy}
-        with _conn() as c:
-            rows = c.execute(LAYERS[name], args).fetchall()
-        return _feature_collection(rows)
+        if name not in layer_cache:
+            minx, miny, maxx, maxy = BBOX_27700
+            args = {"retrofit_pd": sorted(tools.RETROFIT_PD_CODES), "minx": minx, "miny": miny, "maxx": maxx, "maxy": maxy}
+            with _conn() as c:
+                layer_cache[name] = _feature_collection(c.execute(LAYERS[name], args).fetchall())
+        return layer_cache[name]
 
     @app.get("/api/verdicts")
     def get_verdicts():
@@ -359,15 +387,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             b = c.execute("SELECT id FROM src.os_building WHERE id = %s", (building_id,)).fetchone()
             if not b:
                 raise HTTPException(404, "unknown building")
-            rows = c.execute("""
-                SELECT h.uprn, h.address, e.dwelling_type, e.floor_area_m2::float AS floor_area_m2
-                FROM src.home h JOIN src.epc_certificate e USING (certificate_number)
-                WHERE h.building_id = %s ORDER BY h.uprn""", (building_id,)).fetchall()
+            if synth:   # no EPC table read: synthetic values per UPRN
+                rows = [{"uprn": r["uprn"], "address": None,
+                         **{k: synthetic.epc_row(r["uprn"])[k] for k in ("dwelling_type", "floor_area_m2")}}
+                        for r in c.execute("SELECT uprn FROM src.home WHERE building_id = %s ORDER BY uprn",
+                                           (building_id,)).fetchall()]
+            else:
+                rows = c.execute("""
+                    SELECT h.uprn, h.address, e.dwelling_type, e.floor_area_m2::float AS floor_area_m2
+                    FROM src.home h JOIN src.epc_certificate e USING (certificate_number)
+                    WHERE h.building_id = %s ORDER BY h.uprn""", (building_id,)).fetchall()
         homes = [{"uprn": r["uprn"], "label": _label(r["uprn"], r["address"], s.show_addresses),
                   "dwelling_type": r["dwelling_type"], "floor_area_m2": r["floor_area_m2"]} for r in rows]
         if s.show_addresses:  # natural order by address when addresses are shown
             homes.sort(key=lambda h: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", h["label"])])
-        return {"building_id": building_id, "cite": f"OSB:{building_id}", "homes": homes}
+        return {"building_id": building_id, "cite": f"OSB:{building_id}", "homes": homes, "synthetic_epc": synth}
 
     @app.get("/api/home/{uprn}")
     def home(uprn: int):
@@ -386,16 +420,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "constraints": {"result": k["result"], "facts": k["facts"]},
                 "profile": {"facts": p["facts"], "epc": r["epc"], "building": r.get("building")},
                 "assessments": {m: {"result": o["result"], "facts": o["facts"]} for m, o in a.items()},
-                "citations": cites}
+                "citations": cites, "synthetic_epc": synth}
         return _redact(body, s.show_addresses)
 
     @app.post("/api/search")
     def search(body: SearchIn):
         q = body.q.strip()
+        is_uprn = re.fullmatch(r"\d{4,12}", q)
+        if synth and not is_uprn:
+            raise HTTPException(400, "address search is off in synthetic EPC demo mode: search by UPRN")
         with _conn() as c:
-            if re.fullmatch(r"\d{4,12}", q):
-                rows = c.execute("SELECT uprn, address, building_id FROM src.home WHERE uprn::text LIKE %s "
-                                 "ORDER BY uprn LIMIT 20", (q + "%",)).fetchall()
+            if is_uprn:
+                rows = c.execute(f"SELECT uprn, {'NULL AS address' if synth else 'address'}, building_id "
+                                 "FROM src.home WHERE uprn::text LIKE %s ORDER BY uprn LIMIT 20", (q + "%",)).fetchall()
             else:
                 # Each word must start a word in the address; a number must match whole ("14" is not "114").
                 words = [w for w in re.split(r"[\s,]+", q) if w][:8]
@@ -433,6 +470,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
         meta: dict[str, Any] = {}
         geometry = None
+        if kind == "EPC" and synth:
+            # Only synthetic certificate ids exist in this mode; the EPC table is not read.
+            if not synthetic.is_synthetic_cert(key) or not key[len(synthetic.CERT_PREFIX):].isdigit():
+                raise HTTPException(404, "unknown record")
+            uprn = int(key[len(synthetic.CERT_PREFIX):])
+            with _conn() as c:
+                row = c.execute(f"SELECT {_GJ.format(g='geom')} AS geometry FROM src.home WHERE uprn = %s",
+                                (uprn,)).fetchone()
+            if not row:
+                raise HTTPException(404, "unknown record")
+            e = synthetic.epc_row(uprn)
+            return {"id": cid, "kind": kind, "geometry": row["geometry"],
+                    "meta": {"source": synthetic.LABEL, "uprn": uprn,
+                             "registration_date": str(e["registration_date"])}}
         if kind in sql:
             q, g = sql[kind]
             with _conn() as c:
@@ -485,15 +536,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         cites: dict[str, dict] = {}
         for out in run.tool_outputs:
             cites.update(out.get("citations") or {})
-        resp = {"run_id": run.run_id, "question_sent": run.question_sent, "claims": run.claims,
+        # Labelled by code, not left to the model's wording: a claim citing a synthetic EPC is tagged.
+        claims = [{**c, "synthetic_epc": any(i.startswith("EPC:" + synthetic.CERT_PREFIX) for i in c["ids"])}
+                  for c in run.claims]
+        resp = {"run_id": run.run_id, "question_sent": run.question_sent, "claims": claims,
                 "unsupported": run.unsupported, "stripped_ids": run.stripped_ids,
                 "grounding_issues": run.grounding_issues, "caveat": agent.CAVEAT,
                 "tools": [c["name"] for c in run.tool_calls],
-                "citations": {i: cites.get(i, {}) for c in run.claims for i in c["ids"]},
+                "citations": {i: cites.get(i, {}) for c in claims for i in c["ids"]},
                 "cost_usd": run.usage.get("cost_usd"), "llm_calls": run.usage.get("calls"),
                 "cached_calls": run.usage.get("cached"),
                 "session_spent_usd": round(llm._budget["spent"], 6), "budget_usd": s.budget_usd,
-                "rate": guard.state()}
+                "rate": guard.state(), "synthetic_epc": synth,
+                "synthetic_notice": synthetic.NOTICE if synth else None}
         return _redact(resp, s.show_addresses)
 
     # ------------------------------------------------------------------ OS Maps API proxy

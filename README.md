@@ -71,12 +71,31 @@ A FastAPI backend (`src/retrofit_agent/web/app.py`) and one MapLibre GL JS page 
 step). It serves on 127.0.0.1 only, and there is no host option.
 
 - **Layers** (GeoJSON from PostGIS): OS buildings, conservation areas, Article 4 areas, listed buildings,
-  flood zones 2/3 and UPRN points, with toggles and a legend. The basemap is OpenStreetMap raster tiles.
+  flood zones 2/3, UPRN points and the study-area outline, with toggles and a legend. The map opens fitted
+  to the study streets. The basemap is OpenStreetMap raster tiles.
   With `OS_API_KEY` in `.env`, an OS Maps API basemap (Light_3857, zoom 7–16) is also available. Its
   tiles go through the backend, so the key never reaches the browser.
-- **Coordinate transform**: `ST_Transform(geom, 4326)` in PostGIS. The container's PROJ 7.2.1 has no
-  OSTN15 grid, so it uses EPSG:1314 *OSGB36 to WGS 84 (6)*, a 7-parameter Helmert transformation
-  accurate to about 2 m (OSTN15 is about 0.1 m). A test checks that the output matches EPSG:1314.
+- **Map styling** (display only; the tools still read the full records):
+  - *Study area*: one dashed outline per neighbourhood (Jericho, Osney Town), the convex hull of the
+    homes' footprints + 20 m (`src.study_area`).
+  - *Flood zones*: dissolved per zone, so the EA polygons show no seams, and clipped to the study area
+    + 200 m, so there are no rectangle edges (`src.flood_zone_display`). Zone 2, whose extent includes
+    Zone 3, is drawn light, with Zone 3 darker on top. Clicking a shape lists the EA record ids it merges.
+  - *Listed buildings*: black diamonds, which don't clash with the red *constrained* verdict, shown
+    within the study area + 100 m.
+- **Coordinate transform: OSTN15.** The `retrofit-db` image (`docker/db/Dockerfile`) adds the PROJ grid
+  `uk_os_OSTN15_NTv2_OSGBtoETRS.tif` from cdn.proj.org, pinned by sha256. `src.to_wgs84()` runs an
+  explicit PROJ pipeline: inverse BNG projection, OSTN15 NTv2 shift (OSGB36 to ETRS89, about 0.1 m),
+  then ETRS89 taken as WGS 84 (EPSG:1149), as in EPSG *OSGB36 to WGS 84 (9)*. Because the grid is named
+  in the pipeline, a missing grid is an error, never a silent fall-back to the EPSG:1314 Helmert
+  (about 2 m). That Helmert was used before and sat 1.37 m off at the test point. Tests check a known
+  point against the OSTN15 result (to 1 cm) and four points against pyproj (PROJ 9.8) with the same grid
+  (`make proj-grid` fetches a local copy). Grid licence: BSD-2-Clause, derived from Ordnance Survey data
+  (DATA_LICENCES.md).
+  `make load` turns the planning layers (GeoJSON in EPSG:4326) into 27700 with `ST_Transform`, and with
+  the grid installed it now uses OSTN15 there too. Reloading changed 3 of 475 homes, all on a flood-zone
+  edge and none in the eval: two now sit 1.0 m outside Flood Zone 2, and one is still in Zone 3 but
+  under a different EA record id.
 - **Buildings coloured by tool verdict** for solar, heat pump or wall insulation. These come from the
   tools only, with no LLM. They are computed once per server start in the background (about 30 s), and
   a building whose homes differ is shown as *mixed*.
@@ -92,8 +111,46 @@ step). It serves on 127.0.0.1 only, and there is no host option.
   limited to one answer per 20 s and 15 an hour. POSTs need a same-origin header, and the Host header
   must be `127.0.0.1` or `localhost`, which blocks DNS rebinding.
 - **Addresses** are hidden by default: labels are `UPRN n` and every response is pseudonymized.
-  `make web SHOW_ADDRESSES=1` shows them, for private local use only. Screenshots of the map pair
-  locations with EPC-derived verdicts, so treat them as non-public.
+  `make web SHOW_ADDRESSES=1` shows them, for private local use only. In the default mode, screenshots
+  of the map pair locations with real EPC-derived verdicts, so they are not public. Use the public demo
+  mode below.
+- **Panel speed** (`make bench-panel`: `/api/home`, 40 homes, warm PVGIS cell cache, no LLM): median
+  **744 ms before, 44 ms after** (p90 800 → 47 ms, max 48 ms). Over HTTP against uvicorn the median is
+  21 ms. The first request of a process takes about 0.2 s while it compiles the privacy patterns.
+  Changes, in order of effect:
+  - `privacy.pseudonymize` runs a pattern only when its literal occurs in the text: about 250 ms → 1 ms,
+    with output identical on 2,850 adversarial probes.
+  - One reused DB connection per thread (`db.py`): about 10 connections per panel at 9 ms each.
+  - `src.home` became a materialised view with precomputed building counts, refreshed by `make load`.
+  - Dropped an unused `ST_Transform` that set up PROJ in every new backend.
+  - PVGIS cell centres are memoised. The request is unchanged; pyproj set-up costs 45 ms per thread.
+  - GeoJSON layers are cached per server process, so restart `make web` after `make load`.
+
+### Public demo mode (synthetic EPC)
+
+`make web DEMO=1` (or `DEMO_SYNTHETIC_EPC=1 make web`) replaces every EPC attribute with synthetic
+values. **This is the only mode allowed for public screenshots and videos.**
+
+- Values are deterministic per UPRN (seeded from the UPRN's hash) and drawn from fixed RdSAP-style
+  vocabularies. They are never derived from the real certificate: `synthetic.epc_row` reads nothing.
+  The certificate id is `EPC:SYNTH-<uprn>`, with no register link.
+- Labelled *synthetic EPC data* in four places:
+  - a banner on the map itself, so it appears in every frame;
+  - the sidebar, and a badge and note in each home panel;
+  - every tool fact that cites the EPC (`Synthetic EPC data: …`), which is also what the LLM receives;
+  - AI answers: a notice above the answer, a tag on each claim citing a synthetic EPC (set by code, not
+    by the model's wording), and a line in the caveat.
+- Real EPC data is never read for any EPC value. A test traces every SQL statement in this mode (panel,
+  building list, citations, verdicts for all homes, Ask the AI) and fails on any read of
+  `src.epc_certificate`, address, postcode or certificate number. Address search and `SHOW_ADDRESSES`
+  are refused. The one remaining read is the privacy guard's address list, which only blocks addresses
+  from leaving the machine.
+- Still real, all open data: which UPRNs have an EPC (the set of homes) and their street, OS footprints,
+  the constraints and PVGIS.
+
+One live check in this mode (`RETROFIT_WEB_LIVE=1 pytest tests/test_synthetic.py -k live`, wall
+insulation question, uncached, budget $0.05) cost $0.0112: 6 claims kept, 0 dropped, and the only EPC id
+cited was `EPC:SYNTH-<uprn>`.
 
 One live answer through the API (`RETROFIT_WEB_LIVE=1 pytest tests/test_web.py -k live`, solar question,
 uncached) cost $0.0141: Haiku extract and loop $0.0005, Sonnet answer $0.0136.

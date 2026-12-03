@@ -7,6 +7,7 @@ annual kWh = cell kWh/kWp x the home's kWp. Cache: data/cache/pvgis/<cell key>.j
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
@@ -26,9 +27,15 @@ def cell_centre(x: float, y: float) -> tuple[float, float]:
     return (math.floor(x / CELL_M) * CELL_M + CELL_M / 2, math.floor(y / CELL_M) * CELL_M + CELL_M / 2)
 
 
+@functools.lru_cache(maxsize=4096)
+def _cell_lonlat(cx: float, cy: float) -> tuple[float, float]:
+    # Memoised per cell: pyproj sets up a PROJ context per thread (about 45 ms on first use there).
+    return _TO_WGS84.transform(cx, cy)
+
+
 def cell_request(x: float, y: float, aspect: int, angle: int = 35, loss: float = 14.0) -> dict:
     cx, cy = cell_centre(x, y)
-    lon, lat = _TO_WGS84.transform(cx, cy)
+    lon, lat = _cell_lonlat(cx, cy)
     return {"lat": round(lat, 5), "lon": round(lon, 5), "peakpower": 1, "loss": loss, "angle": angle,
             "aspect": aspect, "outputformat": "json"}
 

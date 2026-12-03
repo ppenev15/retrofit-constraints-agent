@@ -31,9 +31,13 @@ section { margin-top: 4px; }
 
 .legend, .toggles { list-style: none; padding: 0; margin: 0; }
 .legend li, .toggles li { display: flex; align-items: center; gap: 8px; padding: 2px 0; }
-.sw { width: 14px; height: 14px; border-radius: 3px; flex: none; border: 1px solid rgb(0 0 0 / .15); }
+.sw { display: inline-block; vertical-align: -2px; width: 14px; height: 14px; border-radius: 3px; flex: none;
+  border: 1px solid rgb(0 0 0 / .15); }
 .sw.line { background: transparent !important; border-width: 2px; }
 .sw.dot { border-radius: 50%; }
+.sw.dash { border-style: dashed; }
+.sw.diamond { width: 11px; height: 11px; margin: 0 1.5px; transform: rotate(45deg); border: 1.5px solid #fff;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / .25); border-radius: 1px; }
 .legend .n { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
 
 button { font: inherit; cursor: pointer; }
@@ -69,3 +73,9 @@ details summary { cursor: pointer; color: var(--muted); }
 dialog { max-width: 720px; border: 1px solid var(--line); border-radius: 10px; }
 #sources-list li { margin: 6px 0; }
 .maplibregl-popup-content { font-size: 12.5px; }
+.synth { font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 10px; vertical-align: middle;
+  background: #263238; color: #ffd54f; text-transform: uppercase; letter-spacing: .03em; }
+.synth-note { background: #eceff1; border: 1px solid #90a4ae; border-left: 4px solid #263238; color: #263238; border-radius: 6px;
+  padding: 6px 8px; font-size: 12.5px; margin: 6px 0; }
+.synth-banner { background: #263238; color: #fff; border-left: 4px solid #ffd54f; padding: 5px 10px; border-radius: 6px; font-size: 13px;
+  box-shadow: 0 1px 4px rgb(0 0 0 / .25); }

@@ -111,20 +111,84 @@ CREATE INDEX ON src.listed_building USING gist (geom_point);
 CREATE INDEX ON src.flood_zone USING gist (geom);
 
 -- A "home" = a UPRN in the study area with an EPC on a study street.
-CREATE VIEW src.home AS
-SELECT DISTINCT ON (e.uprn)
-  e.uprn, e.address, e.street, e.postcode, e.certificate_number,
-  u.geom,
-  b.id AS building_id,
-  b.geom AS building_geom
-FROM src.epc_certificate e
-JOIN src.os_uprn u ON u.uprn = e.uprn
-LEFT JOIN LATERAL (
-  SELECT id, geom FROM src.os_building b
-  WHERE ST_DWithin(b.geom, u.geom, 3)
-  ORDER BY ST_Distance(b.geom, u.geom) LIMIT 1
-) b ON true
-ORDER BY e.uprn, e.registration_date DESC;
+-- Materialised (the panel reads it about 10 times per home): scripts/load.py runs
+-- REFRESH MATERIALIZED VIEW src.home after loading EPCs. Building counts are precomputed here.
+CREATE MATERIALIZED VIEW src.home AS
+WITH latest AS (
+  SELECT DISTINCT ON (e.uprn)
+    e.uprn, e.address, e.street, e.postcode, e.certificate_number,
+    u.geom,
+    b.id AS building_id,
+    b.geom AS building_geom
+  FROM src.epc_certificate e
+  JOIN src.os_uprn u ON u.uprn = e.uprn
+  LEFT JOIN LATERAL (
+    SELECT id, geom FROM src.os_building b
+    WHERE ST_DWithin(b.geom, u.geom, 3)
+    ORDER BY ST_Distance(b.geom, u.geom) LIMIT 1
+  ) b ON true
+  ORDER BY e.uprn, e.registration_date DESC
+)
+SELECT l.*,
+  ST_Area(l.building_geom) AS building_area_m2,
+  CASE WHEN l.building_id IS NULL THEN 0
+       ELSE count(*) OVER (PARTITION BY l.building_id) END AS homes_in_building,
+  (SELECT count(*) FROM src.os_uprn u2 WHERE ST_Intersects(u2.geom, l.building_geom)) AS uprns_in_building
+FROM latest l
+WITH NO DATA;
+CREATE UNIQUE INDEX ON src.home (uprn);
+CREATE INDEX ON src.home (building_id);
+CREATE INDEX ON src.home (certificate_number);
+CREATE INDEX ON src.home USING gist (geom);
+
+-- Display only (web map). Refreshed by scripts/load.py after src.home.
+-- Study area: one outline per neighbourhood, the convex hull of its homes' footprints plus 20 m.
+CREATE MATERIALIZED VIEW src.study_area AS
+SELECT area, name, ST_Multi(ST_Buffer(ST_ConvexHull(ST_Collect(coalesce(building_geom, geom))), 20))
+         ::geometry(MultiPolygon, 27700) AS geom
+FROM (SELECT h.*,
+             CASE WHEN street IN ('EAST STREET', 'BRIDGE STREET') THEN 'osney' ELSE 'jericho' END AS area,
+             CASE WHEN street IN ('EAST STREET', 'BRIDGE STREET')
+                  THEN 'Osney Town: East Street, Bridge Street'
+                  ELSE 'Jericho: Walton, Cardigan, Canal and Great Clarendon Streets' END AS name
+      FROM src.home h) h
+GROUP BY area, name
+WITH NO DATA;
+
+-- Flood zones for display: dissolved (no seams between EA polygons) and clipped to the study area
+-- + 200 m. 'FZ2' is the Zone 2 extent, which includes Zone 3; 'FZ3' is drawn on top. Parts under
+-- 5 m2 are union artefacts and are dropped. `records` lists the EA features merged into each shape.
+-- The tools never read this: constraints come from src.flood_zone.
+CREATE MATERIALIZED VIEW src.flood_zone_display AS
+WITH clip AS (SELECT ST_Buffer(ST_Union(geom), 200) AS g FROM src.study_area),
+zones AS (
+  SELECT z.zone, f.id, f.geom
+  FROM src.flood_zone f, clip,
+       LATERAL (SELECT 'FZ2' AS zone UNION ALL SELECT 'FZ3' WHERE f.flood_zone = 'FZ3') z
+  WHERE ST_Intersects(f.geom, clip.g)
+),
+merged AS (
+  SELECT zone, array_agg(id ORDER BY id) AS records,
+         ST_Intersection(ST_UnaryUnion(ST_Collect(ST_MakeValid(geom)), 0.01), (SELECT g FROM clip)) AS g
+  FROM zones GROUP BY zone
+)
+SELECT zone, records,
+       ST_Multi(ST_Collect(d.geom) FILTER (WHERE ST_Area(d.geom) >= 5))::geometry(MultiPolygon, 27700) AS geom
+FROM merged, LATERAL ST_Dump(g) d
+GROUP BY zone, records
+WITH NO DATA;
+
+-- Display transform EPSG:27700 -> EPSG:4326 with OSTN15 (the grid ships in docker/db/Dockerfile).
+-- An explicit pipeline, so a missing grid is an error, never a silent fall-back to the
+-- EPSG:1314 Helmert (about 2 m). ETRS89 is taken as WGS 84 (EPSG:1149 null transformation),
+-- as PROJ itself does for "OSGB36 to WGS 84 (9)".
+CREATE FUNCTION src.to_wgs84(g geometry) RETURNS geometry
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+  SELECT ST_TransformPipeline(g,
+    '+proj=pipeline +step +inv +proj=tmerc +lat_0=49 +lon_0=-2 +k=0.9996012717 +x_0=400000 '
+    '+y_0=-100000 +ellps=airy +step +proj=hgridshift +grids=uk_os_OSTN15_NTv2_OSGBtoETRS.tif '
+    '+step +proj=unitconvert +xy_in=rad +xy_out=deg', 4326)
+$$;
 
 -- Which homes each NHLE entry covers, and how we know (filled by scripts/load.py).
 --   point_in_polygon : UPRN within 1 m of a mapped NHLE polygon (> 10 m2; most NHLE polygons are ~3 m2 markers)

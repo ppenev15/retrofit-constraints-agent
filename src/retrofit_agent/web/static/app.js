@@ -16,17 +16,20 @@ const VERDICTS = {
 const MEASURE_NAMES = { solar_pv: "Solar PV", heat_pump: "Heat pump", wall_insulation: "Wall insulation" };
 const NO_HOMES = "#e4e1da";
 
+// Listed buildings: a black diamond, so they never read as a verdict colour (red = constrained).
+const LISTED_COLOUR = "#1f2328";
 const LAYER_DEFS = [
-  { id: "flood_zones", label: "Flood zones 2 / 3", on: true, sw: ["#6fa8dc", ""] },
+  { id: "study_area", label: "Study area (study streets)", on: true, sw: ["#0b5cad", "line dash"] },
+  { id: "flood_zones", label: "Flood zone 2 / zone 3 (darker)", on: true, sw: ["#6fa8dc", ""] },
   { id: "conservation_areas", label: "Conservation areas", on: true, sw: ["#2e7d32", "line"] },
   { id: "article4_areas", label: "Article 4 areas", on: false, sw: ["#ad1457", "line"] },
   { id: "buildings", label: "Buildings (by verdict)", on: true, sw: ["#2e8b57", ""] },
-  { id: "listed_buildings", label: "Listed buildings", on: true, sw: ["#b71c1c", "dot"] },
+  { id: "listed_buildings", label: "Listed buildings (within 100 m)", on: true, sw: [LISTED_COLOUR, "diamond"] },
   { id: "uprn_points", label: "UPRN points", on: false, sw: ["#555", "dot"] },
 ];
 const SUBLAYERS = {
-  flood_zones: ["fz-fill"], conservation_areas: ["ca-fill", "ca-line"], article4_areas: ["a4-line"],
-  buildings: ["bld-fill", "bld-line"], listed_buildings: ["lb-pt"], uprn_points: ["up-other", "up-home"],
+  study_area: ["sa-line"], flood_zones: ["fz2-fill", "fz3-fill"], conservation_areas: ["ca-fill", "ca-line"], article4_areas: ["a4-line"],
+  buildings: ["bld-fill", "bld-line"], listed_buildings: ["lb-icon"], uprn_points: ["up-other", "up-home"],
 };
 
 const state = { cfg: null, measure: "solar_pv", verdicts: null, data: {}, citations: {}, home: null, cooldown: null };
@@ -79,13 +82,28 @@ function verdictColour(prop) {
   return m;
 }
 
+function diamondIcon(size = 26) {
+  // Drawn at 2x for sharp edges; a white halo keeps it readable on any building fill.
+  const c = document.createElement("canvas");
+  c.width = c.height = size;
+  const g = c.getContext("2d"), m = size / 2, r = m - 3;
+  g.beginPath(); g.moveTo(m, m - r); g.lineTo(m + r, m); g.lineTo(m, m + r); g.lineTo(m - r, m); g.closePath();
+  g.fillStyle = LISTED_COLOUR; g.fill();
+  g.lineWidth = 3; g.strokeStyle = "#fff"; g.stroke();
+  return g.getImageData(0, 0, size, size);
+}
+
 function addLayers() {
   const add = (id, data) => map.addSource(id, { type: "geojson", data, promoteId: "cite" });
   for (const d of LAYER_DEFS) add(d.id, state.data[d.id]);
   add("hl", { type: "FeatureCollection", features: [] });
+  map.addImage("listed-diamond", diamondIcon(), { pixelRatio: 2 });
 
-  map.addLayer({ id: "fz-fill", type: "fill", source: "flood_zones",
-    paint: { "fill-color": ["match", ["get", "zone"], "FZ3", "#3d85c6", "#9fc5e8"], "fill-opacity": 0.28 } });
+  // Flood shapes are dissolved per zone and clipped to the study area + 200 m (src.flood_zone_display).
+  map.addLayer({ id: "fz2-fill", type: "fill", source: "flood_zones", filter: ["==", ["get", "zone"], "FZ2"],
+    paint: { "fill-color": "#9fc5e8", "fill-opacity": 0.35, "fill-antialias": false } });
+  map.addLayer({ id: "fz3-fill", type: "fill", source: "flood_zones", filter: ["==", ["get", "zone"], "FZ3"],
+    paint: { "fill-color": "#3d85c6", "fill-opacity": 0.3, "fill-antialias": false } });
   map.addLayer({ id: "ca-fill", type: "fill", source: "conservation_areas",
     paint: { "fill-color": "#2e7d32", "fill-opacity": 0.06 } });
   map.addLayer({ id: "ca-line", type: "line", source: "conservation_areas",
@@ -100,8 +118,10 @@ function addLayers() {
     paint: { "circle-radius": 1.8, "circle-color": "#777", "circle-opacity": 0.6 } });
   map.addLayer({ id: "up-home", type: "circle", source: "uprn_points", filter: ["get", "home"],
     paint: { "circle-radius": 4, "circle-color": "#555", "circle-stroke-color": "#fff", "circle-stroke-width": 1 } });
-  map.addLayer({ id: "lb-pt", type: "circle", source: "listed_buildings",
-    paint: { "circle-radius": 5, "circle-color": "#b71c1c", "circle-stroke-color": "#fff", "circle-stroke-width": 1.5 } });
+  map.addLayer({ id: "sa-line", type: "line", source: "study_area",
+    paint: { "line-color": "#0b5cad", "line-width": 2.5, "line-dasharray": [2, 1.5], "line-opacity": 0.9 } });
+  map.addLayer({ id: "lb-icon", type: "symbol", source: "listed_buildings",
+    layout: { "icon-image": "listed-diamond", "icon-allow-overlap": true, "icon-ignore-placement": true } });
   map.addLayer({ id: "hl-fill", type: "fill", source: "hl", filter: ["==", ["geometry-type"], "Polygon"],
     paint: { "fill-color": "#f5b301", "fill-opacity": 0.3 } });
   map.addLayer({ id: "hl-line", type: "line", source: "hl", filter: ["!=", ["geometry-type"], "Point"],
@@ -224,6 +244,15 @@ function openPanel(...kids) {
 const CONSTRAINT_NAMES = { conservation_area: "Conservation area", article_4: "Article 4",
   listed_building: "Listed building", flood_zone: "Flood zone" };
 
+function syntheticBadge() {
+  return state.cfg.synthetic_epc
+    ? el("span", { class: "synth", title: state.cfg.synthetic_notice }, "synthetic EPC data") : null;
+}
+
+function syntheticNote() {
+  return state.cfg.synthetic_epc ? el("p", { class: "synth-note" }, state.cfg.synthetic_notice) : null;
+}
+
 function badge(v) {
   const [c, label] = VERDICTS[v] || ["#777", v];
   return el("span", { class: "badge", style: `background:${c}` }, label);
@@ -237,6 +266,7 @@ async function loadBuilding(id) {
     const counts = state.verdicts?.buildings[state.measure][id]?.counts;
     openPanel(
       el("h3", {}, "OS building ", chips([b.cite])),
+      syntheticNote(),
       b.homes.length ? el("p", {}, `${b.homes.length} homes with an EPC in this footprint (OS merges terraces). Choose one:`)
                      : el("p", { class: "note" }, "No home with an EPC in this building."),
       counts ? el("p", { class: "note" }, `${MEASURE_NAMES[state.measure]}: ` +
@@ -277,15 +307,17 @@ async function loadHome(uprn, fly = false) {
     factList(a.facts)));
 
   openPanel(
-    el("h3", {}, h.label),
+    el("h3", {}, h.label, " ", syntheticBadge()),
+    syntheticNote(),
     h.building_id ? el("p", { class: "note" }, "Building ", chips([`OSB:${h.building_id}`]),
       el("button", { class: "link", style: "margin:0 0 0 6px", onclick: () => loadBuilding(h.building_id) }, "other homes in this building")) : null,
     el("h2", {}, "Planning constraints (tools)"),
     el("ul", { class: "facts" }, rows),
     el("details", {}, el("summary", {}, "Constraint facts"), factList(h.constraints.facts)),
-    el("h2", {}, "Retrofit measures (tools)"),
+    el("h2", {}, "Retrofit measures (tools)", state.cfg.synthetic_epc ? " · synthetic EPC data" : ""),
     ...cards,
-    el("details", {}, el("summary", {}, "EPC and building facts"), factList(h.profile.facts)),
+    el("details", {}, el("summary", {}, state.cfg.synthetic_epc ? "EPC (synthetic) and building facts" : "EPC and building facts"),
+      factList(h.profile.facts)),
     el("div", { id: "cite-meta", class: "cite-meta", hidden: true }),
     askBox(uprn));
 }
@@ -342,16 +374,18 @@ function startCooldown(btn, secs) {
 function renderAnswer(r) {
   const sec = (name, title) => {
     const cs = r.claims.filter((c) => c.section === name);
-    return cs.length ? [el("h4", {}, title), el("ul", { class: "facts" }, cs.map((c) => el("li", {}, c.text, " ", chips(c.ids))))] : [];
+    return cs.length ? [el("h4", {}, title), el("ul", { class: "facts" }, cs.map((c) => el("li", {}, c.synthetic_epc ? [el("span", { class: "synth" }, "synthetic EPC data"), " "] : null,
+      c.text, " ", chips(c.ids))))] : [];
   };
   const cost = r.cost_usd === null || r.cost_usd === undefined ? "?" : `$${r.cost_usd.toFixed(4)}`;
   return el("div", {},
+    r.synthetic_epc ? el("p", { class: "synth-note" }, el("strong", {}, "AI answer on synthetic EPC data. "), r.synthetic_notice) : null,
     el("p", { class: "note" }, "Sent to the LLM: ", el("em", {}, r.question_sent)),
     ...sec("verdict", "Verdict"), ...sec("constraints", "Constraints"),
     r.claims.length ? null : el("p", { class: "note" }, "No supported claims."),
     r.unsupported.length ? el("details", {}, el("summary", {}, `${r.unsupported.length} claim(s) dropped as unsupported`),
       el("ul", { class: "facts" }, r.unsupported.map((u) => el("li", {}, u.text, el("small", { class: "note" }, ` (${u.reason})`))))) : null,
-    el("div", { class: "caveat" }, r.caveat),
+    el("div", { class: "caveat" }, r.caveat, r.synthetic_epc ? [el("br", {}), "Synthetic EPC data: the EPC values behind this answer are generated, not this home's certificate."] : null),
     el("div", { class: "cost" }, `Cost of this answer: ${cost} (${r.llm_calls} LLM calls, ${r.cached_calls} from local cache). ` +
       `Session: $${r.session_spent_usd.toFixed(4)} of $${r.budget_usd}.`));
 }
@@ -373,6 +407,10 @@ function buildControls() {
   for (const b of state.cfg.basemaps) {
     bm.append(el("label", {}, el("input", { type: "radio", name: "basemap", value: b, checked: b === "osm",
       onchange: () => { for (const x of state.cfg.basemaps) map.setLayoutProperty(`base-${x}`, "visibility", x === b ? "visible" : "none"); } }), names[b]));
+  }
+  if (state.cfg.synthetic_epc) {
+    $("#q").placeholder = "UPRN (address search off in demo mode)";
+    $(".sub").after(el("p", { class: "synth-note" }, state.cfg.synthetic_notice));
   }
   if (!state.cfg.basemaps.includes("os")) bm.after(el("p", { class: "note" }, "Add OS_API_KEY to .env for the OS Maps basemap."));
 
@@ -412,7 +450,14 @@ async function openSources() {
 
 function popupFor(f) {
   const p = f.properties;
-  const lines = [el("strong", {}, p.name || (p.zone ? `Flood ${p.zone.replace("FZ", "Zone ")}` : p.cite))];
+  if (f.layer.id === "sa-line") return el("div", {}, el("strong", {}, "Study area"), el("div", {}, p.name));
+  if (p.zone) {
+    const ids = String(p.records || "").split(",").filter(Boolean).map((i) => `FZ:${i}`);
+    return el("div", {}, el("strong", {}, p.zone === "FZ3" ? "Flood Zone 3" : "Flood Zone 2 (includes Zone 3)"),
+      el("div", { class: "note" }, `Dissolved from ${ids.length} EA record(s), clipped to the study area + 200 m:`),
+      el("div", {}, chips(ids)));
+  }
+  const lines = [el("strong", {}, p.name || p.cite)];
   if (p.grade) lines.push(el("div", {}, `Grade ${p.grade}`));
   if (p.pd_rights) lines.push(el("div", {}, `PD rights removed: ${p.pd_rights}` + (p.relevant_to_retrofit ? "" : " (not retrofit-related)")));
   if (p.flood_source) lines.push(el("div", {}, p.flood_source));
@@ -423,9 +468,15 @@ function popupFor(f) {
 async function main() {
   state.cfg = await api("/api/config");
   map = new maplibregl.Map({ container: "map", style: baseStyle(state.cfg), bounds: state.cfg.bounds,
+                             fitBoundsOptions: { padding: 20 },
                              maxBounds: [[-1.32, 51.73], [-1.22, 51.78]] });
   map.addControl(new maplibregl.NavigationControl({ showCompass: false }));
   map.addControl(new maplibregl.ScaleControl({ unit: "metric" }));
+  if (state.cfg.synthetic_epc) {
+    // On the map itself, so every screenshot or video frame carries it.
+    map.addControl({ onAdd: () => el("div", { class: "maplibregl-ctrl synth-banner" },
+      el("strong", {}, "Synthetic EPC data"), " · public demo: EPC values are generated, not real"), onRemove() {} }, "top-left");
+  }
   buildControls();
   const loaded = new Promise((ok) => map.on("load", ok));
   const names = LAYER_DEFS.map((d) => d.id);
@@ -435,7 +486,7 @@ async function main() {
   addLayers();
   pollVerdicts();
 
-  const clickable = ["up-home", "lb-pt", "bld-fill", "a4-line", "fz-fill", "ca-fill"];
+  const clickable = ["up-home", "lb-icon", "bld-fill", "a4-line", "fz3-fill", "fz2-fill", "sa-line", "ca-fill"];
   map.on("click", (e) => {
     const f = map.queryRenderedFeatures(e.point, { layers: clickable.filter((l) => map.getLayoutProperty(l, "visibility") !== "none") })[0];
     if (!f) return;

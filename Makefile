@@ -1,12 +1,18 @@
 # Container: retrofit-db on 127.0.0.1:5433 (never planning-db / 5432).
 PY := uv run python
-.PHONY: up down download extract fetch load data test tools demo eval eval-labels eval-import bench aggregates listed-report web
+.PHONY: up down proj-grid bench-panel download extract fetch load data test tools demo eval eval-labels eval-import bench aggregates listed-report web
 
-up:          ## start PostGIS (needs docker group or sudo)
-	docker compose up -d --wait
+up:          ## build (adds the OSTN15 grid) and start PostGIS (needs docker group or sudo)
+	docker compose up -d --build --wait
 
 down:
 	docker compose down
+
+OSTN15 := uk_os_OSTN15_NTv2_OSGBtoETRS.tif
+proj-grid:   ## local copy of the OSTN15 grid for the pyproj cross-check test (the DB image has its own)
+	mkdir -p data/proj
+	curl -sSfL -o data/proj/$(OSTN15) https://cdn.proj.org/$(OSTN15)
+	echo "5d6ed64d2119952c4c559fa1fccbc594b6520fc3ec3ef2fc10be13202c4384fa  data/proj/$(OSTN15)" | sha256sum -c
 
 download:    ## OS OpenData (no key): Open Map Local SP tile + Open UPRN
 	mkdir -p data/raw/os_openmap_local/x data/raw/os_open_uprn
@@ -50,8 +56,11 @@ eval-labels: ## write data/eval/labelling.csv for labelling (FORCE=1 to overwrit
 eval-import: ## read the labelled CSV back into the eval files (validates; all-or-nothing)
 	$(PY) scripts/labelling.py import
 
+bench-panel: ## web panel latency per home (/api/home, no LLM)
+	RETROFIT_ALLOW_LLM=0 $(PY) scripts/bench_panel.py
+
 bench:       ## latency / tokens / cost per question and for a parallel area run
 	$(PY) scripts/bench.py
 
-web:         ## local map on 127.0.0.1:$(or $(PORT),8765) (BUDGET=0.20 enables Ask the AI; SHOW_ADDRESSES=1 private use)
-	$(PY) scripts/web.py --port $(or $(PORT),8765) $(if $(BUDGET),--budget $(BUDGET)) $(if $(SHOW_ADDRESSES),--show-addresses)
+web:         ## local map on 127.0.0.1:$(or $(PORT),8765) (BUDGET=0.20 enables Ask the AI; DEMO=1 synthetic EPC, the only public mode; SHOW_ADDRESSES=1 private use)
+	$(if $(DEMO),DEMO_SYNTHETIC_EPC=1) $(PY) scripts/web.py --port $(or $(PORT),8765) $(if $(BUDGET),--budget $(BUDGET)) $(if $(SHOW_ADDRESSES),--show-addresses)

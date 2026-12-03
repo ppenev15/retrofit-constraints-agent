@@ -9,10 +9,11 @@ import os
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from pyproj import Geod
 from pyproj.transformer import TransformerGroup
 
 from retrofit_agent import agent, llm, privacy
-from retrofit_agent.config import DATABASE_URL
+from retrofit_agent.config import DATABASE_URL, ROOT
 from retrofit_agent.web import app as web
 
 try:
@@ -33,6 +34,11 @@ UI = {"X-Retrofit-UI": "1"}
 def db_one(sql, *args):
     with psycopg.connect(DATABASE_URL) as c:
         return c.execute(sql, args).fetchone()
+
+
+def db_all(sql, *args):
+    with psycopg.connect(DATABASE_URL) as c:
+        return c.execute(sql, args).fetchall()
 
 
 @pytest.fixture
@@ -64,7 +70,13 @@ def test_layers_are_geojson_in_oxford(client, name):
     fc = r.json()
     assert fc["type"] == "FeatureCollection" and fc["features"]
     for f in fc["features"]:
-        assert f["properties"]["cite"].split(":")[0] in ("OSB", "CA", "A4", "NHLE", "FZ", "UPRN")
+        p = f["properties"]
+        if name == "flood_zones":     # dissolved: lists the EA records merged into the shape
+            assert p["zone"] in ("FZ2", "FZ3") and p["records"]
+        elif name == "study_area":
+            assert p["name"]
+        else:
+            assert p["cite"].split(":")[0] in ("OSB", "CA", "A4", "NHLE", "UPRN")
         c = f["geometry"]["coordinates"]
         while isinstance(c[0], list):
             c = c[0]
@@ -83,16 +95,106 @@ def test_unknown_layer_404(client):
     assert client.get("/api/layers/epc_certificate").status_code == 404
 
 
-def test_transform_is_the_documented_helmert(client):
-    """ST_Transform output matches EPSG:1314 (OSGB36 to WGS 84 (6)), the method TRANSFORM_NOTE states."""
-    x, y = db_one("SELECT ST_X(geom), ST_Y(geom) FROM src.os_uprn WHERE uprn = %s", JERICHO)
+# A fixed BNG point in the study area and its OSTN15 result: PROJ 9.8.1 (pyproj 3.8.0), operation
+# "OSGB36 to WGS 84 (9)" with uk_os_OSTN15_NTv2_OSGBtoETRS.tif (sha256 5d6ed64d...4384fa).
+KNOWN_BNG = (450500.0, 206500.0)
+KNOWN_OSTN15 = (-1.2697791812, 51.7549269465)
+GRID = ROOT / "data" / "proj" / "uk_os_OSTN15_NTv2_OSGBtoETRS.tif"
+_GEOD = Geod(ellps="WGS84")
+
+
+def metres(a, b):
+    return _GEOD.inv(a[0], a[1], b[0], b[1])[2]
+
+
+def db_to_wgs84(x, y):
+    return db_one("SELECT ST_X(g), ST_Y(g) FROM (SELECT src.to_wgs84(ST_SetSRID(ST_MakePoint(%s, %s), 27700)) g) t", x, y)
+
+
+@pytest.mark.filterwarnings("ignore:Best transformation is not available")
+def test_transform_is_ostn15_known_point():
+    """PostGIS (PROJ 7.2.1 + grid in retrofit-db) gives the OSTN15 result for a known point, to 1 cm,
+    and is clearly not the EPSG:1314 Helmert it replaced (about 1.4 m away here)."""
+    got = db_to_wgs84(*KNOWN_BNG)
+    assert metres(got, KNOWN_OSTN15) < 0.01, got
     helmert = next(t for t in TransformerGroup(27700, 4326, always_xy=True).transformers
                    if "OSGB36 to WGS 84 (6)" in t.description)
-    lon, lat = helmert.transform(x, y)
+    assert metres(got, helmert.transform(*KNOWN_BNG)) > 1.0
+
+
+@pytest.mark.skipif(not GRID.exists(), reason="local copy of the OSTN15 grid not in data/proj (make proj-grid)")
+def test_transform_matches_pyproj_with_the_same_grid():
+    """Independent PROJ (pyproj, PROJ 9.x) with the same grid file agrees with PostGIS at several points."""
+    import pyproj
+    pyproj.datadir.append_data_dir(str(GRID.parent))
+    ostn = next(t for t in TransformerGroup(27700, 4326, always_xy=True).transformers
+                if "uk_os_OSTN15_NTv2_OSGBtoETRS" in t.to_proj4())
+    for x, y in [KNOWN_BNG, (449800.0, 205600.0), (451100.0, 207400.0), (450000.0, 206000.0)]:
+        assert metres(db_to_wgs84(x, y), ostn.transform(x, y)) < 0.01, (x, y)
+
+
+def test_map_geometry_uses_the_grid(client):
+    x, y = db_one("SELECT ST_X(geom), ST_Y(geom) FROM src.os_uprn WHERE uprn = %s", JERICHO)
     g = client.get(f"/api/cite/UPRN:{JERICHO}").json()["geometry"]
-    assert g["type"] == "Point"
-    assert abs(g["coordinates"][0] - lon) < 2e-6 and abs(g["coordinates"][1] - lat) < 2e-6
-    assert "EPSG:1314" in client.get("/api/config").json()["transform"]
+    assert g["type"] == "Point" and metres(g["coordinates"], db_to_wgs84(x, y)) < 0.01
+    assert "OSTN15" in client.get("/api/config").json()["transform"]
+
+
+def test_transform_never_falls_back_to_helmert():
+    """src.to_wgs84 names its grid explicitly: a missing grid is an error, not a silent Helmert."""
+    src = db_one("SELECT prosrc FROM pg_proc WHERE proname = 'to_wgs84'")[0]
+    assert "hgridshift" in src and "uk_os_OSTN15_NTv2_OSGBtoETRS.tif" in src
+
+
+# --------------------------------------------------------------------------- display layers + initial view
+
+def test_flood_layer_dissolved_and_clipped(client):
+    fc = client.get("/api/layers/flood_zones").json()
+    assert sorted(f["properties"]["zone"] for f in fc["features"]) == ["FZ2", "FZ3"]  # one shape per zone
+    ids = {r[0] for r in db_all("SELECT id FROM src.flood_zone")}
+    for f in fc["features"]:
+        assert f["geometry"]["type"] == "MultiPolygon"
+        assert set(f["properties"]["records"].split(",")) <= ids
+    assert db_one("""SELECT bool_and(ST_CoveredBy(d.geom, ST_Buffer((SELECT ST_Union(geom) FROM src.study_area), 200.01)))
+                     FROM src.flood_zone_display d""")[0]
+    # Dissolved: no two parts of one zone touch along an edge (a seam would leave them as separate parts).
+    assert not db_one("""SELECT bool_or(ST_Length(ST_Intersection(a.geom, b.geom)) > 0.5)
+                         FROM (SELECT zone, (ST_Dump(geom)).path p, (ST_Dump(geom)).geom FROM src.flood_zone_display) a
+                         JOIN (SELECT zone, (ST_Dump(geom)).path p, (ST_Dump(geom)).geom FROM src.flood_zone_display) b
+                           ON a.zone = b.zone AND a.p < b.p""")[0]
+
+
+def test_flood_display_does_not_change_constraints(client):
+    """The tools still read src.flood_zone: Osney's Flood Zone 3 record ids are EA feature ids."""
+    k = client.get(f"/api/home/{OSNEY_FZ3}").json()["constraints"]["result"]["flood_zone"]
+    assert k["zone"] == "FZ3" and all(db_one("SELECT 1 FROM src.flood_zone WHERE 'FZ:' || id = %s", r["id"])
+                                      for r in k["records"])
+
+
+def test_listed_layer_limited_to_study_area_plus_100m(client):
+    fc = client.get("/api/layers/listed_buildings").json()
+    shown = {f["properties"]["cite"] for f in fc["features"]}
+    near = {f"NHLE:{r[0]}" for r in db_all(
+        "SELECT list_entry FROM src.listed_building WHERE geom_point IS NOT NULL AND "
+        "ST_DWithin(geom_point, (SELECT ST_Union(geom) FROM src.study_area), 100)")}
+    assert shown == near and "NHLE:1047101" in shown
+    assert len(shown) < db_one("SELECT count(*) FROM src.listed_building WHERE geom_point IS NOT NULL")[0]
+
+
+def test_study_area_outline_covers_every_home(client):
+    fc = client.get("/api/layers/study_area").json()
+    assert len(fc["features"]) == 2   # Jericho and Osney Town
+    assert db_one("SELECT bool_and(ST_Within(h.geom, (SELECT ST_Union(geom) FROM src.study_area))) FROM src.home h")[0]
+
+
+def test_initial_view_is_the_study_streets(client):
+    (w, s_), (e, n) = client.get("/api/config").json()["bounds"]
+    lon_lat = db_all("SELECT ST_X(g), ST_Y(g) FROM (SELECT src.to_wgs84(geom) g FROM src.home) t")
+    assert all(w <= x <= e and s_ <= y <= n for x, y in lon_lat)
+    # tighter than the old whole-bbox view (449800,205600 - 451100,207400)
+    bw, bs = db_to_wgs84(449800.0, 205600.0)
+    be, bn = db_to_wgs84(451100.0, 207400.0)
+    assert (e - w) * (n - s_) < (be - bw) * (bn - bs)
 
 
 # --------------------------------------------------------------------------- home / building / search
@@ -362,9 +464,9 @@ def test_sources_list_every_dataset(client):
     names = " ".join(x["name"] for x in s["sources"])
     n = db_one("SELECT count(*) FROM src.dataset")[0]
     assert sum("[" in x["name"] for x in s["sources"]) == n
-    for word in ("OpenStreetMap", "PVGIS", "MapLibre"):
+    for word in ("OpenStreetMap", "PVGIS", "MapLibre", "OSTN15"):
         assert word in names
-    assert "EPSG:1314" in s["transform"]
+    assert "OSTN15" in s["transform"] and "BSD-2-Clause" in s["transform"]
 
 
 def test_serve_binds_loopback_only(monkeypatch):

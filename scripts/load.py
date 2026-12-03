@@ -125,6 +125,12 @@ def load(cur: psycopg.Cursor) -> dict[str, int]:
         ne += 1
     n["epc_certificate"] = ne
 
+    # --- precomputed homes (materialised view; read about 10 times per web panel)
+    cur.execute("REFRESH MATERIALIZED VIEW src.home")
+    cur.execute("ANALYZE src.home")
+    cur.execute("REFRESH MATERIALIZED VIEW src.study_area")          # web map display layers
+    cur.execute("REFRESH MATERIALIZED VIEW src.flood_zone_display")
+
     # --- listed building -> home matches
     cur.execute("""
         INSERT INTO src.listed_home_match

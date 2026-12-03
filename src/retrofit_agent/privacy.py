@@ -118,28 +118,49 @@ def find_leaks(obj, ids: Identifiers | None = None) -> set[str]:
 
 
 @functools.cache
-def _pseudo_patterns() -> list[tuple[re.Pattern, str]]:
+def _pseudo_patterns() -> list[tuple[re.Pattern, str, str | None]]:
+    """(pattern, replacement, needle), longest address first. `needle` is a literal every match of the
+    pattern contains after norm(): the normalized address or core. None for the postcode pattern."""
     ids = identifiers()
     by_core: dict[str, list[int]] = {}
-    pats: list[tuple[str, re.Pattern, str]] = []
+    pats: list[tuple[str, re.Pattern, str, str]] = []
     for u, a, street, pc in ids.homes:
         tail = rf"(?:,?\s*Oxford)?(?:,?\s*{re.escape(pc)})?" if pc else r"(?:,?\s*Oxford)?"
-        pats.append((a, re.compile(rf"(?<![\w-]){re.escape(a)}{tail}", re.I), f"UPRN {u}"))
+        pats.append((a, re.compile(rf"(?<![\w-]){re.escape(a)}{tail}", re.I), f"UPRN {u}", norm(a)))
         for core in core_addresses(a, street):
             by_core.setdefault(core, []).append(u)
     for core, us in by_core.items():  # e.g. "98 example street" typed for a building of flats
         words = r"[\s,]+".join(re.escape(w) for w in core.split())
         pats.append((core, re.compile(rf"(?<![\w-]){words}(?:,?\s*Oxford)?(?!\w)", re.I),
-                     " / ".join(f"UPRN {u}" for u in sorted(us))))
+                     " / ".join(f"UPRN {u}" for u in sorted(us)), core))
     pats.sort(key=lambda p: -len(p[0]))  # longest first: 'Flat 2, 98 X Street' before '98 X Street'
-    out = [(p, r) for _, p, r in pats]
-    out.append((_postcode_re(ids.postcodes), "<postcode>"))
+    out: list[tuple[re.Pattern, str, str | None]] = [(p, r, n) for _, p, r, n in pats]
+    out.append((_postcode_re(ids.postcodes), "<postcode>", None))
     return out
 
 
+def _postcode_needles() -> tuple[str, ...]:
+    return tuple(sorted(p.replace(" ", "").lower() for p in identifiers().postcodes))
+
+
 def pseudonymize(text: str) -> str:
-    for pat, repl in _pseudo_patterns():
-        text = pat.sub(repl, text)
+    """Every known EPC address -> "UPRN n", every EPC postcode -> "<postcode>".
+
+    Same result as applying every pattern in order, but a pattern runs only when its needle occurs in
+    norm() of the current text (a match implies the needle does). The postcode pattern runs only when
+    some postcode, spaces removed, occurs in the text with whitespace removed. A typical panel response
+    takes about 1 ms instead of about 250 ms for 940 substitutions."""
+    n = norm(text)
+    for pat, repl, needle in _pseudo_patterns():
+        if needle is None:
+            squashed = re.sub(r"\s+", "", text).lower()
+            if not any(p in squashed for p in _postcode_needles()):
+                continue
+        elif needle not in n:
+            continue
+        new = pat.sub(repl, text)
+        if new != text:
+            text, n = new, norm(new)
     return text
 
 

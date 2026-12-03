@@ -8,6 +8,9 @@ Citation ids:
   NHLE:<list entry>  FZ:<EA feature id>  PVGIS:<request hash>  RULE:<rule id>
   DS:<dataset>@<retrieved date>   <- cited for "checked, nothing found" results
 A constraint is only ever reported as applying together with its record id.
+
+DEMO_SYNTHETIC_EPC=1 (synthetic.py): EPC rows come from synthetic.epc_row, cited as EPC:SYNTH-<uprn>,
+every fact citing one starts "Synthetic EPC data:", and no address or postcode is read.
 """
 from __future__ import annotations
 
@@ -15,11 +18,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-import psycopg
-from psycopg.rows import dict_row
-
-from retrofit_agent import pvgis
-from retrofit_agent.config import DATABASE_URL
+from retrofit_agent import pvgis, synthetic
+from retrofit_agent.db import connect as _conn
 from retrofit_agent.rules import rule_citation
 
 LISTED_NEARBY_M = 25.0
@@ -45,29 +45,38 @@ class Evidence:
 
     def fact(self, claim: str, *cites: str) -> None:
         assert cites, f"uncited fact: {claim}"
+        if any(c.startswith("EPC:" + synthetic.CERT_PREFIX) for c in cites):
+            claim = f"Synthetic EPC data: {claim}"
         self.facts.append({"claim": claim, "cite": list(cites)})
 
     def out(self, result: Any) -> dict:
         return {"result": result, "facts": self.facts, "citations": self.citations}
 
 
-def _conn() -> psycopg.Connection:
-    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+# EPC-derived columns of src.home. Not read in synthetic mode.
+_REAL_EPC_COLS = "h.address, h.postcode, h.certificate_number"
+_NO_EPC_COLS = "NULL::text AS address, NULL::text AS postcode, NULL::text AS certificate_number"
 
 
 def _home(cur, uprn: int) -> dict:
-    cur.execute("""
-        SELECT h.uprn, h.address, h.street, h.postcode, h.certificate_number, h.building_id,
+    cur.execute(f"""
+        SELECT h.uprn, h.street, h.building_id, {_NO_EPC_COLS if synthetic.enabled() else _REAL_EPC_COLS},
                ST_X(h.geom) AS x, ST_Y(h.geom) AS y,
-               ST_X(ST_Transform(h.geom, 4326)) AS lon, ST_Y(ST_Transform(h.geom, 4326)) AS lat,
-               ST_Area(h.building_geom) AS building_area_m2,
-               (SELECT count(*) FROM src.home h2 WHERE h2.building_id = h.building_id) AS homes_in_building,
-               (SELECT count(*) FROM src.os_uprn u2 WHERE ST_Intersects(u2.geom, h.building_geom)) AS uprns_in_building
-        FROM src.home h WHERE h.uprn = %s""", (uprn,))
+               h.building_area_m2, h.homes_in_building, h.uprns_in_building
+        FROM src.home h WHERE h.uprn = %s""""", (uprn,))
     row = cur.fetchone()
     if not row:
         raise ValueError(f"UPRN {uprn} is not a home in the study area")
     return row
+
+
+def epc_for(cur, h: dict) -> dict:
+    """The home's EPC row: synthetic in demo mode (the real table is not queried), else the latest
+    real certificate."""
+    if synthetic.enabled():
+        return synthetic.epc_row(h["uprn"])
+    cur.execute("SELECT * FROM src.epc_certificate WHERE certificate_number = %s", (h["certificate_number"],))
+    return cur.fetchone()
 
 
 def _dataset_cite(ev: Evidence, cur, dataset: str) -> str:
@@ -84,6 +93,10 @@ def _uprn_cite(ev: Evidence, h: dict) -> str:
 
 
 def _epc_cite(ev: Evidence, cert: dict) -> str:
+    if synthetic.is_synthetic_cert(cert["certificate_number"]):
+        return ev.cite(f"EPC:{cert['certificate_number']}", {
+            "source": f"{synthetic.LABEL} (public demo mode); not a real certificate",
+            "registration_date": str(cert["registration_date"]), "schema": cert["schema_type"]})
     return ev.cite(f"EPC:{cert['certificate_number']}", {
         "source": "MHCLG EPC register", "registration_date": str(cert["registration_date"]),
         "schema": cert["schema_type"],
@@ -95,14 +108,21 @@ def _epc_cite(ev: Evidence, cert: dict) -> str:
 def search_homes(street: str | None = None, query: str | None = None, limit: int = 50) -> dict:
     """Find homes (UPRNs with an EPC) by street name and/or free-text address fragment."""
     ev = Evidence()
-    sql, args = "SELECT uprn, address, postcode, certificate_number FROM src.home WHERE true", []
+    if synthetic.enabled():
+        if query:
+            raise ValueError("address search is off in synthetic EPC demo mode")
+        sql, args = "SELECT uprn, NULL AS address, NULL AS postcode, NULL AS certificate_number FROM src.home WHERE true", []
+        order = " ORDER BY street, uprn LIMIT %s"
+    else:
+        sql, args = "SELECT uprn, address, postcode, certificate_number FROM src.home WHERE true", []
+        order = " ORDER BY street, NULLIF(regexp_replace(address, '\\D.*$', ''), '')::int NULLS LAST, address LIMIT %s"
     if street:
         sql += " AND street = upper(%s)"
         args.append(street.strip())
     if query:
         sql += " AND address ILIKE %s"
         args.append(f"%{query.strip()}%")
-    sql += " ORDER BY street, NULLIF(regexp_replace(address, '\\D.*$', ''), '')::int NULLS LAST, address LIMIT %s"
+    sql += order
     args.append(limit)
     with _conn() as c, c.cursor() as cur:
         cur.execute(sql, args)
@@ -110,7 +130,10 @@ def search_homes(street: str | None = None, query: str | None = None, limit: int
     homes = []
     for r in rows:
         u = ev.cite(f"UPRN:{r['uprn']}", {"source": "OS Open UPRN"})
-        e = ev.cite(f"EPC:{r['certificate_number']}", {"source": "MHCLG EPC register"})
+        if synthetic.enabled():
+            e = _epc_cite(ev, synthetic.epc_row(r["uprn"]))
+        else:
+            e = ev.cite(f"EPC:{r['certificate_number']}", {"source": "MHCLG EPC register"})
         homes.append({"uprn": r["uprn"], "address": r["address"], "postcode": r["postcode"], "cite": [u, e]})
     return ev.out({"count": len(homes), "homes": homes})
 
@@ -120,10 +143,10 @@ def get_home_profile(uprn: int) -> dict:
     ev = Evidence()
     with _conn() as c, c.cursor() as cur:
         h = _home(cur, uprn)
-        cur.execute("SELECT * FROM src.epc_certificate WHERE certificate_number = %s", (h["certificate_number"],))
-        e = cur.fetchone()
+        e = epc_for(cur, h)
     u, epc = _uprn_cite(ev, h), _epc_cite(ev, e)
-    ev.fact(f"Address: {h['address']}, {h['postcode']}", epc, u)
+    if h["address"]:
+        ev.fact(f"Address: {h['address']}, {h['postcode']}", epc, u)
     ev.fact(f"EPC band {e['band']} (SAP {e['rating']}), registered {e['registration_date']}", epc)
     for label, col in [("Dwelling type", "dwelling_type"), ("Total floor area (m2)", "floor_area_m2"),
                        ("Construction age band (RdSAP code)", "age_band"), ("Walls", "walls"),

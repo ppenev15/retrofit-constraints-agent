@@ -20,6 +20,7 @@ fetch. Confirm those by hand before publishing.
 | PVGIS v5.3 PVcalc (EU JRC), called at runtime | PV yield estimates | Commission reuse policy | **Not verified** |
 | OpenStreetMap raster tiles (web map basemap, loaded by the browser) | basemap | ODbL; tile usage policy applies | Not verified in this build |
 | OS Maps API Light_3857 (web map, optional, needs OS_API_KEY) | basemap | OS OpenData zooms 7–16 | Not verified (no key yet) |
+| PROJ grid `uk_os_OSTN15_NTv2_OSGBtoETRS.tif` (PROJ-data `uk_os`, converted from OS OSTN15 NTv2), built into the `retrofit-db` image | EPSG:27700 → 4326 for the web map (OSTN15) | BSD-2-Clause | Verified (PROJ-data `uk_os/uk_os_README.txt` and the file's TIFF copyright tag) |
 | MHCLG EPC register API (domestic) | home energy facts | OGL v3.0 **except address fields** | Verified (licensing-restrictions page) |
 
 ## Attribution statements
@@ -51,6 +52,16 @@ This is the standard EA wording, but it was *not verified* from the dataset page
 (https://environment.data.gov.uk/dataset/04532375-a198-476e-985e-0579a0a11b47 did not render for automated
 fetch). The WFS GetCapabilities AccessConstraints says: "These datasets have been made freely available by
 Defra and its agencies for your use."
+
+**OSTN15 grid** (https://cdn.proj.org/uk_os_OSTN15_NTv2_OSGBtoETRS.tif, sha256
+`5d6ed64d2119952c4c559fa1fccbc594b6520fc3ec3ef2fc10be13202c4384fa`, fetched 2026-12-03 by
+`docker/db/Dockerfile`; a local copy for tests via `make proj-grid` sits in gitignored `data/proj/`). The file's
+TIFF copyright tag says:
+> Derived from work by Ordnance Survey. The 2-Clause BSD License https://opensource.org/licenses/bsd-license.php
+
+PROJ-data's `uk_os/uk_os_README.txt` lists the same licence for "United Kingdom: OSGB36 -> ETRS89"
+(source: Ordnance Survey, "GeoTIFF converted from NTv2"). The grid is not committed here. BSD-2-Clause
+requires keeping the notice if the image or the file is redistributed.
 
 **PVGIS**: results are cited per request (`PVGIS:<hash>` holds the full request URL). Reuse and citation
 terms were *not verified* (the JRC pages did not render for automated fetch). Check
