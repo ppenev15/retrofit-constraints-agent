@@ -1,6 +1,6 @@
 # Container: retrofit-db on 127.0.0.1:5433 (never planning-db / 5432).
 PY := uv run python
-.PHONY: up down download extract fetch load data test tools demo eval eval-labels eval-import bench aggregates listed-report
+.PHONY: up down download extract fetch load data test tools demo eval eval-labels eval-import bench aggregates listed-report web
 
 up:          ## start PostGIS (needs docker group or sudo)
 	docker compose up -d --wait
@@ -52,3 +52,6 @@ eval-import: ## read the labelled CSV back into the eval files (validates; all-o
 
 bench:       ## latency / tokens / cost per question and for a parallel area run
 	$(PY) scripts/bench.py
+
+web:         ## local map on 127.0.0.1:$(or $(PORT),8765) (BUDGET=0.20 enables Ask the AI; SHOW_ADDRESSES=1 private use)
+	$(PY) scripts/web.py --port $(or $(PORT),8765) $(if $(BUDGET),--budget $(BUDGET)) $(if $(SHOW_ADDRESSES),--show-addresses)

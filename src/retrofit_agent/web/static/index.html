@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Retrofit constraints map: Jericho and Osney Town</title>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css"
+      integrity="sha384-uTttxo/aOKbdE5RlD/SPzSDoDmNvGlUYPjONi2MN/b7c9HPSvW07OIuyP7uL6jxK" crossorigin="anonymous">
+<script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"
+        integrity="sha384-nXMl9YiLoSG5KBPTFgvxVuIqQQcqIvo0bFrvoEaGJC6r7IibIzF1S36Zbf/sKBtL" crossorigin="anonymous"></script>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="app">
+  <aside id="controls">
+    <h1>Retrofit constraints</h1>
+    <p class="sub">Jericho and Osney Town, Oxford</p>
+
+    <form id="search" autocomplete="off">
+      <input id="q" type="search" placeholder="Address or UPRN (local lookup)" aria-label="Search by address or UPRN">
+      <ul id="results" hidden></ul>
+    </form>
+
+    <section>
+      <h2>Colour buildings by</h2>
+      <div id="measure" class="seg" role="radiogroup">
+        <label><input type="radio" name="measure" value="solar_pv" checked> Solar</label>
+        <label><input type="radio" name="measure" value="heat_pump"> Heat pump</label>
+        <label><input type="radio" name="measure" value="wall_insulation"> Wall insulation</label>
+      </div>
+      <p class="note" id="verdict-status">Computing tool verdicts…</p>
+      <ul id="legend" class="legend"></ul>
+    </section>
+
+    <section>
+      <h2>Layers</h2>
+      <ul id="layers" class="toggles"></ul>
+    </section>
+
+    <section>
+      <h2>Basemap</h2>
+      <div id="basemap" class="seg"></div>
+    </section>
+
+    <button id="sources-btn" class="link">Sources and attribution</button>
+  </aside>
+
+  <main id="map"></main>
+
+  <aside id="panel" hidden>
+    <button id="panel-close" class="close" aria-label="Close panel">×</button>
+    <div id="panel-body"></div>
+  </aside>
+</div>
+
+<dialog id="sources">
+  <h2>Sources and attribution</h2>
+  <ul id="sources-list"></ul>
+  <p class="note" id="transform-note"></p>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

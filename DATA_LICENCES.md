@@ -18,6 +18,8 @@ fetch. Confirm those by hand before publishing.
 | Historic England NHLE (listed building points/polygons, ArcGIS service) | listed building status | OGL (service metadata) | Verified (service copyrightText); terms page returned HTTP 403 |
 | Environment Agency Flood Map for Planning (Rivers and Sea), Flood Zones 2 and 3 | flood zone | Free reuse per WFS access constraints; dataset licence page not readable | **Not verified** (expected OGL v3.0) |
 | PVGIS v5.3 PVcalc (EU JRC), called at runtime | PV yield estimates | Commission reuse policy | **Not verified** |
+| OpenStreetMap raster tiles (web map basemap, loaded by the browser) | basemap | ODbL; tile usage policy applies | Not verified in this build |
+| OS Maps API Light_3857 (web map, optional, needs OS_API_KEY) | basemap | OS OpenData zooms 7–16 | Not verified (no key yet) |
 | MHCLG EPC register API (domestic) | home energy facts | OGL v3.0 **except address fields** | Verified (licensing-restrictions page) |
 
 ## Attribution statements

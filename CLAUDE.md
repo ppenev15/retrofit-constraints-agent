@@ -44,6 +44,7 @@ eval labels.
   - `pvgis.py`
   - `listed_match.py`: parses NHLE entry names
   - `labelling.py`: eval CSV export/import
+  - `web/app.py` + `web/static/`: local map (FastAPI + MapLibre, no build step); see README "Web map"
 - `scripts/`: one per make target (`_common.py` handles redaction/display; output shows `<UPRN n>` unless
   `--show-addresses`)
 - `sql/schema.sql`: schema `src`, view `src.home`
@@ -52,9 +53,11 @@ eval labels.
 
 ## Commands
 
-`make up | data | load | test | tools | demo | eval | eval-labels | eval-import | bench | aggregates | listed-report`
+`make up | data | load | test | tools | demo | eval | eval-labels | eval-import | bench | aggregates | listed-report | web`
 
 - Tests: `make test` (sets `RETROFIT_ALLOW_LLM=0`). DB-backed tests need `retrofit-db` up.
+- Web: `make web BUDGET=0.20` serves http://127.0.0.1:8765 (loopback only; no BUDGET means Ask the AI
+  is off). Live API test: `RETROFIT_WEB_LIVE=1 uv run pytest tests/test_web.py -k live` (about $0.014).
 - `RETROFIT_LLM_CACHE=0` bypasses the local LLM result cache. Use it when measuring cost.
 
 ## Current state (2026-12-03)
@@ -68,7 +71,11 @@ eval labels.
   (pinned `anthropic` plus a cached system prompt). See the README section "Inference engineering"
   for the numbers.
 - Demo: about $0.040 for the 3 example homes, 22 claims kept and 0 dropped.
-- Spend so far (log sums): about $0.157 + $0.043 + $0.044 + $0.293 (bench) + $0.040, roughly $0.58 of $3.
+- Spend so far (log sums): about $0.157 + $0.043 + $0.044 + $0.293 (bench) + $0.040 + $0.014 (web live
+  test), roughly $0.59 of $3.
+- Web map: added 2026-12-03 (FastAPI + MapLibre 5.24.1 from unpkg with SRI). The transform is EPSG:1314
+  Helmert (no OSTN15 grid in the container). OS_API_KEY is not set yet, so the OS basemap is untested
+  live.
 - Eval: 32 questions, all `unchecked`. `data/eval/labelling.csv` has been exported for the owner.
 
 ## Next steps

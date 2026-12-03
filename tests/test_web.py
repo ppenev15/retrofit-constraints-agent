@@ -1,0 +1,403 @@
+"""Web map API (src/retrofit_agent/web). Needs the loaded PostGIS; skipped without it.
+
+No LLM calls here except test_live_ask, which runs only with RETROFIT_WEB_LIVE=1 (budget $0.10).
+Real addresses are read from the local DB at run time and never written into this file.
+"""
+import json
+import os
+
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+from pyproj.transformer import TransformerGroup
+
+from retrofit_agent import agent, llm, privacy
+from retrofit_agent.config import DATABASE_URL
+from retrofit_agent.web import app as web
+
+try:
+    with psycopg.connect(DATABASE_URL, connect_timeout=2) as _c:
+        _c.execute("SELECT 1 FROM src.home LIMIT 1")
+    DB = True
+except psycopg.OperationalError:
+    DB = False
+pytestmark = pytest.mark.skipif(not DB, reason="PostGIS not reachable / not loaded")
+
+LISTED_WALTON = 100120841598     # in NHLE 1047101
+OSNEY_FZ3 = 100120816370         # Osney Town CA, Flood Zone 3
+JERICHO = 100120810558           # Jericho CA + Article 4
+BASE = "http://127.0.0.1:8765"
+UI = {"X-Retrofit-UI": "1"}
+
+
+def db_one(sql, *args):
+    with psycopg.connect(DATABASE_URL) as c:
+        return c.execute(sql, args).fetchone()
+
+
+@pytest.fixture
+def make_client(monkeypatch, tmp_path):
+    """Client factory. Isolates the LLM budget, result cache and usage log from the real ones."""
+    monkeypatch.setattr(llm, "_budget", {"limit": None, "spent": 0.0})
+    monkeypatch.setattr(llm, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(llm, "USAGE_LOG", tmp_path / "usage.jsonl")
+
+    def make(**kw):
+        kw.setdefault("precompute_verdicts", False)
+        kw.setdefault("llm_enabled", False)
+        kw.setdefault("os_api_key", "")
+        return TestClient(web.create_app(web.Settings(**kw)), base_url=BASE)
+    return make
+
+
+@pytest.fixture
+def client(make_client):
+    return make_client()
+
+
+# --------------------------------------------------------------------------- layers + transform
+
+@pytest.mark.parametrize("name", list(web.LAYERS))
+def test_layers_are_geojson_in_oxford(client, name):
+    r = client.get(f"/api/layers/{name}")
+    assert r.status_code == 200
+    fc = r.json()
+    assert fc["type"] == "FeatureCollection" and fc["features"]
+    for f in fc["features"]:
+        assert f["properties"]["cite"].split(":")[0] in ("OSB", "CA", "A4", "NHLE", "FZ", "UPRN")
+        c = f["geometry"]["coordinates"]
+        while isinstance(c[0], list):
+            c = c[0]
+        lon, lat = c
+        assert -1.40 < lon < -1.15 and 51.70 < lat < 51.82, (name, c)
+    assert not privacy.find_leaks(r.text)
+
+
+def test_buildings_layer_counts_homes(client):
+    fc = client.get("/api/layers/buildings").json()
+    assert sum(f["properties"]["homes"] for f in fc["features"]) == db_one(
+        "SELECT count(*) FROM src.home WHERE building_id IS NOT NULL")[0]
+
+
+def test_unknown_layer_404(client):
+    assert client.get("/api/layers/epc_certificate").status_code == 404
+
+
+def test_transform_is_the_documented_helmert(client):
+    """ST_Transform output matches EPSG:1314 (OSGB36 to WGS 84 (6)), the method TRANSFORM_NOTE states."""
+    x, y = db_one("SELECT ST_X(geom), ST_Y(geom) FROM src.os_uprn WHERE uprn = %s", JERICHO)
+    helmert = next(t for t in TransformerGroup(27700, 4326, always_xy=True).transformers
+                   if "OSGB36 to WGS 84 (6)" in t.description)
+    lon, lat = helmert.transform(x, y)
+    g = client.get(f"/api/cite/UPRN:{JERICHO}").json()["geometry"]
+    assert g["type"] == "Point"
+    assert abs(g["coordinates"][0] - lon) < 2e-6 and abs(g["coordinates"][1] - lat) < 2e-6
+    assert "EPSG:1314" in client.get("/api/config").json()["transform"]
+
+
+# --------------------------------------------------------------------------- home / building / search
+
+def test_home_constraints_and_tool_facts(client):
+    r = client.get(f"/api/home/{LISTED_WALTON}")
+    assert r.status_code == 200
+    h = r.json()
+    assert h["label"] == f"UPRN {LISTED_WALTON}"
+    k = h["constraints"]["result"]
+    assert k["listed_building"]["status"] == "applies"
+    assert "NHLE:1047101" in [x["id"] for x in k["listed_building"]["records"]]
+    assert set(h["assessments"]) == {"heat_pump", "solar_pv", "wall_insulation"}
+    facts = h["constraints"]["facts"] + h["profile"]["facts"] + [f for a in h["assessments"].values() for f in a["facts"]]
+    for f in facts:
+        assert f["cite"] and all(c in h["citations"] for c in f["cite"]), f
+    assert not any(f["claim"].startswith("Address:") for f in facts)
+    assert not privacy.find_leaks(r.text)
+
+
+def test_home_flood_zone(client):
+    k = client.get(f"/api/home/{OSNEY_FZ3}").json()["constraints"]["result"]
+    assert k["flood_zone"]["status"] == "applies" and k["flood_zone"]["zone"] == "FZ3"
+
+
+def test_home_unknown_404(client):
+    assert client.get("/api/home/1").status_code == 404
+
+
+def test_show_addresses_mode_is_opt_in(make_client):
+    address = db_one("SELECT address FROM src.home WHERE uprn = %s", LISTED_WALTON)[0]
+    shown = make_client(show_addresses=True).get(f"/api/home/{LISTED_WALTON}").json()
+    assert address in shown["label"]
+    hidden = make_client().get(f"/api/home/{LISTED_WALTON}").json()
+    assert address not in json.dumps(hidden)
+
+
+def test_building_lists_flats(client):
+    bid, n = db_one("SELECT building_id, count(*) FROM src.home WHERE building_id IS NOT NULL "
+                    "GROUP BY building_id ORDER BY count(*) DESC, building_id LIMIT 1")
+    assert n > 1
+    r = client.get(f"/api/building/{bid}")
+    b = r.json()
+    assert len(b["homes"]) == n and b["cite"] == f"OSB:{bid}"
+    assert all(h["label"] == f"UPRN {h['uprn']}" for h in b["homes"])
+    assert not privacy.find_leaks(r.text)
+    assert client.get("/api/building/nope").status_code == 404
+
+
+def test_search_by_uprn_and_address(client):
+    r = client.post("/api/search", json={"q": str(LISTED_WALTON)[:9]}, headers=UI)
+    assert LISTED_WALTON in [x["uprn"] for x in r.json()["results"]]
+    address = db_one("SELECT address FROM src.home WHERE uprn = %s", LISTED_WALTON)[0]
+    r = client.post("/api/search", json={"q": address}, headers=UI)
+    assert r.json()["results"][0]["uprn"] == LISTED_WALTON
+    number = address.split()[0].strip(",")
+    got = [x["uprn"] for x in client.post("/api/search", json={"q": number}, headers=UI).json()["results"]]
+    assert LISTED_WALTON in got
+    for u in got:  # a whole-number match only: "14" must not find "114"
+        assert db_one("SELECT address ~* %s FROM src.home WHERE uprn = %s", rf"\m{number}\M", u)[0], u
+    assert not privacy.find_leaks(r.text)  # labels are UPRNs unless show_addresses
+
+
+def test_search_is_post_only_and_same_origin(client):
+    assert client.get("/api/search", params={"q": "x"}).status_code == 405
+    assert client.post("/api/search", json={"q": "walton"}).status_code == 403        # no UI header
+    assert client.post("/api/search", json={"q": "walton"},
+                       headers={**UI, "Origin": "http://evil.example"}).status_code == 403
+    assert client.post("/api/search", json={"q": "walton"},
+                       headers={**UI, "Origin": BASE}).status_code == 200
+
+
+def test_foreign_host_header_refused(client):
+    assert client.get("/api/config", headers={"Host": "evil.example"}).status_code == 400
+
+
+# --------------------------------------------------------------------------- citations
+
+@pytest.mark.parametrize("cid,kind,geom", [
+    ("NHLE:1047101", "NHLE", "Point"), (f"UPRN:{JERICHO}", "UPRN", "Point"),
+    ("RULE:LBC", "RULE", None), ("PDR:14A", "PDR", None)])
+def test_cite_lookup(client, cid, kind, geom):
+    r = client.get(f"/api/cite/{cid}")
+    assert r.status_code == 200
+    j = r.json()
+    assert j["kind"] == kind and (j["geometry"] or {}).get("type") == geom
+    assert j["meta"]
+
+
+def test_cite_lookup_for_every_constraint_kind(client):
+    h = client.get(f"/api/home/{JERICHO}").json()
+    ids = list(h["citations"])
+    for prefix in ("CA:", "A4:", "OSB:", "EPC:", "DS:", "PVGIS:"):
+        cid = next((i for i in ids if i.startswith(prefix)), None)
+        if prefix in ("DS:", "PVGIS:") and cid is None:
+            continue
+        assert cid, prefix
+        r = client.get(f"/api/cite/{cid}")
+        assert r.status_code == 200, cid
+        if prefix in ("CA:", "A4:", "OSB:", "EPC:"):
+            assert r.json()["geometry"]["type"] in ("Point", "MultiPolygon", "Polygon"), cid
+        assert not privacy.find_leaks(r.text)
+    fz = client.get(f"/api/home/{OSNEY_FZ3}").json()["constraints"]["result"]["flood_zone"]["records"][0]["id"]
+    assert client.get(f"/api/cite/{fz}").json()["geometry"]["type"] == "MultiPolygon"
+
+
+def test_cite_unknown(client):
+    for cid in ("NHLE:1", "RULE:NOPE", "XX:1", "CA:abc"):
+        assert client.get(f"/api/cite/{cid}").status_code == 404, cid
+
+
+# --------------------------------------------------------------------------- verdicts
+
+def test_verdicts_roll_up_per_building(client, monkeypatch):
+    bid, uprns = db_one("SELECT building_id, array_agg(uprn ORDER BY uprn) FROM src.home "
+                        "WHERE building_id IS NOT NULL GROUP BY building_id HAVING count(*) > 1 "
+                        "ORDER BY building_id LIMIT 1")
+    fake = {m: (lambda m: lambda u: {"result": {"suitability": "good" if u != uprns[0] or m != "solar_pv" else "poor"}})(m)
+            for m in web.MEASURES}
+    monkeypatch.setattr(web, "MEASURES", fake)
+    v = client.app.state.verdicts
+    v._compute()
+    assert v.status == "ready", v.error
+    r = client.get("/api/verdicts").json()
+    assert r["status"] == "ready"
+    assert len(r["homes"]["heat_pump"]) == db_one("SELECT count(*) FROM src.home")[0]
+    assert r["buildings"]["heat_pump"][bid] == {"verdict": "good", "counts": {"good": len(uprns)}}
+    assert r["buildings"]["solar_pv"][bid]["verdict"] == "mixed"
+    assert r["homes"]["solar_pv"][str(uprns[0])] == "poor"
+
+
+# --------------------------------------------------------------------------- Ask the AI
+
+class FakeProvider:
+    """Stands in for OpenRouter: records requests, returns tool calls then one cited claim."""
+    name = "fake"
+
+    def __init__(self, uprn):
+        self.uprn, self.requests = uprn, []
+
+    def chat(self, model, messages, tools, temperature, max_tokens, **kw):
+        self.requests.append({"messages": json.loads(json.dumps(messages)), "tools": tools})
+        if kw.get("response_format"):
+            claims = {"claims": [
+                {"section": "verdict", "text": f"UPRN {self.uprn} was assessed.", "ids": [f"UPRN:{self.uprn}"]},
+                {"section": "verdict", "text": "It is listed.", "ids": ["NOPE:1"]}]}
+            msg = {"role": "assistant", "content": json.dumps(claims)}
+        elif not tools:
+            msg = {"role": "assistant", "content": json.dumps({"uprn": self.uprn, "street": None, "measures": []})}
+        elif not any(m["role"] == "tool" for m in messages):
+            msg = {"role": "assistant", "content": None, "tool_calls": [
+                {"id": f"c{i}", "type": "function", "function": {"name": n, "arguments": json.dumps({"uprn": self.uprn})}}
+                for i, n in enumerate(["get_home_profile", "get_planning_constraints", "assess_heat_pump"])]}
+        else:
+            msg = {"role": "assistant", "content": "DONE"}
+        return {"choices": [{"message": msg}], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001}}
+
+
+@pytest.fixture
+def fake_llm(monkeypatch):
+    def install(uprn):
+        p = FakeProvider(uprn)
+        monkeypatch.setattr(llm, "provider", lambda: p)
+        return p
+    return install
+
+
+def test_ask_refused_without_llm_or_budget(make_client):
+    assert make_client().post("/api/ask", json={"uprn": JERICHO}, headers=UI).status_code == 503
+    c = make_client(llm_enabled=True)
+    r = c.post("/api/ask", json={"uprn": JERICHO}, headers=UI)
+    assert r.status_code == 403 and "BUDGET" in r.json()["detail"]
+    assert make_client(llm_enabled=True, budget_usd=0.1).post("/api/ask", json={"uprn": JERICHO}).status_code == 403
+
+
+def test_ask_runs_agent_with_uprn_only(make_client, fake_llm):
+    p = fake_llm(JERICHO)
+    c = make_client(llm_enabled=True, budget_usd=0.10)
+    r = c.post("/api/ask", json={"uprn": JERICHO, "measure": "solar_pv"}, headers=UI)
+    assert r.status_code == 200, r.text
+    a = r.json()
+    assert a["question_sent"] == web.ASK_TEMPLATES["solar_pv"].format(home=f"UPRN {JERICHO}")
+    assert a["caveat"] == agent.CAVEAT
+    assert a["cost_usd"] == pytest.approx(0.004)        # 4 fake calls x $0.001
+    assert a["session_spent_usd"] == pytest.approx(0.004) and a["budget_usd"] == 0.10
+    kept = {c["text"]: c["ids"] for c in a["claims"]}
+    assert kept[f"UPRN {JERICHO} was assessed."] == [f"UPRN:{JERICHO}"]
+    assert [u["text"] for u in a["unsupported"]] == ["It is listed."]
+    for c_ in a["claims"]:
+        assert all(i in a["citations"] for i in c_["ids"])
+    assert p.requests and all(not privacy.find_leaks(req) for req in p.requests)
+    assert '"address"' not in json.dumps(p.requests)
+    assert not privacy.find_leaks(r.text)
+
+
+def test_ask_rate_limited(make_client, fake_llm):
+    fake_llm(JERICHO)
+    c = make_client(llm_enabled=True, budget_usd=0.10, min_interval_s=60, max_per_hour=5)
+    assert c.post("/api/ask", json={"uprn": JERICHO}, headers=UI).status_code == 200
+    r = c.post("/api/ask", json={"uprn": JERICHO}, headers=UI)
+    assert r.status_code == 429 and "Retry-After" in r.headers
+    c = make_client(llm_enabled=True, budget_usd=0.10, min_interval_s=0, max_per_hour=2)
+    assert [c.post("/api/ask", json={"uprn": JERICHO}, headers=UI).status_code for _ in range(3)] == [200, 200, 429]
+
+
+def test_ask_stops_at_budget(make_client, fake_llm):
+    fake_llm(JERICHO)
+    c = make_client(llm_enabled=True, budget_usd=0.002, min_interval_s=0)
+    first = c.post("/api/ask", json={"uprn": JERICHO}, headers=UI)
+    assert first.status_code == 402          # budget runs out between the agent's calls
+    assert c.post("/api/ask", json={"uprn": JERICHO}, headers=UI).status_code == 402
+
+
+def test_ask_validates_input(make_client, fake_llm):
+    p = fake_llm(JERICHO)
+    c = make_client(llm_enabled=True, budget_usd=0.10, min_interval_s=0)
+    assert c.post("/api/ask", json={"uprn": 1}, headers=UI).status_code == 404
+    assert c.post("/api/ask", json={"uprn": JERICHO, "measure": "x"}, headers=UI).status_code == 422
+    assert c.post("/api/ask", json={"uprn": "7 Example Street"}, headers=UI).status_code == 422
+    assert c.post("/api/ask", json={"uprn": JERICHO, "question": "free text"}, headers=UI).status_code in (200, 422)
+    assert all("free text" not in json.dumps(r) for r in p.requests)
+
+
+# --------------------------------------------------------------------------- OS basemap proxy, static, binding
+
+class FakeHTTP:
+    def __init__(self, status=200):
+        self.status, self.calls = status, []
+
+    def get(self, url, params=None):
+        self.calls.append((url, params))
+        return type("R", (), {"status_code": self.status, "content": b"\x89PNG fake",
+                              "headers": {"content-type": "image/png"}})()
+
+
+def test_os_tiles_off_without_key(client):
+    assert client.get("/tiles/os/15/16300/10870.png").status_code == 404
+    assert client.get("/api/config").json()["basemaps"] == ["osm"]
+
+
+def test_os_tiles_proxied_key_stays_server_side(make_client):
+    key = "test-os-key-123"
+    c = make_client(os_api_key=key)
+    c.app.state.http = fake = FakeHTTP()
+    r = c.get("/tiles/os/15/16300/10870.png")
+    assert r.status_code == 200 and r.content == b"\x89PNG fake"
+    assert fake.calls[0][1] == {"key": key} and "/15/16300/10870.png" in fake.calls[0][0]
+    for body in (r.text, c.get("/api/config").text, c.get("/").text, c.get("/static/app.js").text,
+                 json.dumps(dict(r.headers))):
+        assert key not in body
+    assert c.get("/api/config").json()["basemaps"] == ["osm", "os"]
+    assert c.get("/tiles/os/18/1/1.png").status_code == 404          # outside the OpenData zoom range
+    c.app.state.http = FakeHTTP(status=401)
+    r = c.get("/tiles/os/15/16300/10870.png")
+    assert r.status_code == 502 and key not in r.text
+
+
+def test_index_and_static(client):
+    r = client.get("/")
+    assert r.status_code == 200 and "maplibre-gl@" in r.text and 'integrity="sha384-' in r.text
+    assert client.get("/static/app.js").status_code == 200
+    assert client.get("/docs").status_code == 404
+
+
+def test_sources_list_every_dataset(client):
+    s = client.get("/api/sources").json()
+    names = " ".join(x["name"] for x in s["sources"])
+    n = db_one("SELECT count(*) FROM src.dataset")[0]
+    assert sum("[" in x["name"] for x in s["sources"]) == n
+    for word in ("OpenStreetMap", "PVGIS", "MapLibre"):
+        assert word in names
+    assert "EPSG:1314" in s["transform"]
+
+
+def test_serve_binds_loopback_only(monkeypatch):
+    import uvicorn
+    seen = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: seen.update(kw))
+    web.serve(web.Settings(precompute_verdicts=False, llm_enabled=False, os_api_key=""))
+    assert seen["host"] == "127.0.0.1" == web.HOST
+
+
+def test_config_exposes_no_secrets(client):
+    body = client.get("/api/config").text
+    for name in ("OPENROUTER_API_KEY", "EPC_BEARER_TOKEN", "OS_API_KEY"):
+        v = os.environ.get(name)
+        if v:
+            assert v not in body
+
+
+# --------------------------------------------------------------------------- live (opt-in, billed)
+
+@pytest.mark.skipif(os.environ.get("RETROFIT_WEB_LIVE") != "1" or os.environ.get("RETROFIT_ALLOW_LLM") == "0",
+                    reason="live LLM test: set RETROFIT_WEB_LIVE=1 (budget $0.10)")
+def test_live_ask(monkeypatch, tmp_path):
+    """One real agent run through the API. Budget $0.10; local result cache bypassed so cost is real."""
+    monkeypatch.setattr(llm, "_budget", {"limit": None, "spent": 0.0})
+    monkeypatch.setenv("RETROFIT_LLM_CACHE", "0")
+    c = TestClient(web.create_app(web.Settings(budget_usd=0.10, precompute_verdicts=False, os_api_key="")),
+                   base_url=BASE)
+    r = c.post("/api/ask", json={"uprn": JERICHO, "measure": "solar_pv"}, headers=UI)
+    assert r.status_code == 200, r.text
+    a = r.json()
+    print(f"\nlive ask: {len(a['claims'])} claims kept, {len(a['unsupported'])} dropped, cost ${a['cost_usd']}")
+    assert a["claims"] and a["caveat"] == agent.CAVEAT
+    assert all(c_["ids"] and all(i in a["citations"] for i in c_["ids"]) for c_ in a["claims"])
+    assert 0 < a["cost_usd"] <= 0.10 and a["session_spent_usd"] <= 0.10 + 0.05
+    assert not privacy.find_leaks(r.text)

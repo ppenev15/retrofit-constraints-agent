@@ -62,7 +62,41 @@ make tools                        # every tool on 3 example homes (no LLM)
 make demo | make eval | make bench   # LLM; RETROFIT_BUDGET_USD caps spend
 make eval-labels                  # labelling CSV for the owner (see LABELLING.md)
 make eval-import                  # read the labelled CSV back
+make web BUDGET=0.20              # local map on http://127.0.0.1:8765 (BUDGET enables "Ask the AI")
 ```
+
+## Web map (`make web`)
+
+A FastAPI backend (`src/retrofit_agent/web/app.py`) and one MapLibre GL JS page (`src/retrofit_agent/web/static/`, no build
+step). It serves on 127.0.0.1 only, and there is no host option.
+
+- **Layers** (GeoJSON from PostGIS): OS buildings, conservation areas, Article 4 areas, listed buildings,
+  flood zones 2/3 and UPRN points, with toggles and a legend. The basemap is OpenStreetMap raster tiles.
+  With `OS_API_KEY` in `.env`, an OS Maps API basemap (Light_3857, zoom 7–16) is also available. Its
+  tiles go through the backend, so the key never reaches the browser.
+- **Coordinate transform**: `ST_Transform(geom, 4326)` in PostGIS. The container's PROJ 7.2.1 has no
+  OSTN15 grid, so it uses EPSG:1314 *OSGB36 to WGS 84 (6)*, a 7-parameter Helmert transformation
+  accurate to about 2 m (OSTN15 is about 0.1 m). A test checks that the output matches EPSG:1314.
+- **Buildings coloured by tool verdict** for solar, heat pump or wall insulation. These come from the
+  tools only, with no LLM. They are computed once per server start in the background (about 30 s), and
+  a building whose homes differ is shown as *mixed*.
+- **Click a building, or search by address or UPRN.** The lookup runs on the local DB only and is sent
+  by POST, so typed addresses stay out of the access log. The side panel shows constraints and tool facts
+  straight away with no LLM, and lists the flats when one OS footprint holds several homes.
+- **Ask the AI** runs the agent on a fixed question template with the UPRN. The browser cannot send free
+  text to the LLM, and `llm.check_outgoing` still refuses any request with an address. The panel shows
+  the claims with their ids, the dropped claims, the fixed caveat, the cost of the answer and the
+  session spend. Every id chip is clickable: it highlights the cited feature on the map and shows the
+  record's metadata.
+- **Guards**: Ask is refused without `BUDGET` (per-process cap, at most $3), runs one at a time, and is
+  limited to one answer per 20 s and 15 an hour. POSTs need a same-origin header, and the Host header
+  must be `127.0.0.1` or `localhost`, which blocks DNS rebinding.
+- **Addresses** are hidden by default: labels are `UPRN n` and every response is pseudonymized.
+  `make web SHOW_ADDRESSES=1` shows them, for private local use only. Screenshots of the map pair
+  locations with EPC-derived verdicts, so treat them as non-public.
+
+One live answer through the API (`RETROFIT_WEB_LIVE=1 pytest tests/test_web.py -k live`, solar question,
+uncached) cost $0.0141: Haiku extract and loop $0.0005, Sonnet answer $0.0136.
 
 ## Inference engineering
 

@@ -1,0 +1,523 @@
+"""Local web map: FastAPI backend for a single-page MapLibre GL JS frontend (static/, no build step).
+
+Served on 127.0.0.1 only (see `serve`). Endpoints:
+  GET  /api/config                 basemaps, flags, budget state
+  GET  /api/sources                attribution for every source shown or used
+  GET  /api/layers/{name}          GeoJSON (EPSG:4326) from PostGIS
+  GET  /api/verdicts               tool verdicts per home and per building (computed once, no LLM)
+  GET  /api/building/{id}          homes in one OS building (flats listed to choose from)
+  GET  /api/home/{uprn}            constraints + tool facts for one home (no LLM)
+  POST /api/search                 address / UPRN lookup in the local DB (POST: keeps typed addresses
+                                   out of the access log)
+  GET  /api/cite/{id}              geometry + metadata of a cited record (for highlighting)
+  POST /api/ask                    runs the agent for one UPRN (rate-limited, budgeted)
+  GET  /tiles/os/{z}/{x}/{y}.png   OS Maps API proxy (only when OS_API_KEY is set; key stays server-side)
+
+Coordinate transform: geometries are stored in EPSG:27700 and sent as EPSG:4326 via PostGIS
+ST_Transform. The container's PROJ 7.2.1 has no OSTN15 grid (network off), so it uses
+EPSG:1314 "OSGB36 to WGS 84 (6)", a 7-parameter Helmert transformation (about 2 m accuracy), not
+OSTN15 (about 0.1 m). TRANSFORM_NOTE below is shown in the attribution panel.
+
+Privacy:
+- Ask the AI sends only a fixed question template with the UPRN. The browser cannot send free text
+  to the LLM, and llm.check_outgoing still refuses any request with an EPC address or postcode.
+- By default responses carry no EPC address or postcode (labels are "UPRN n"). Addresses are shown only
+  with show_addresses (make web SHOW_ADDRESSES=1), for private local use. Address search works in
+  both modes, against the local DB only.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import threading
+import time
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+import psycopg
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from psycopg.rows import dict_row
+from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from retrofit_agent import agent, llm, privacy, pvgis, tools
+from retrofit_agent.config import BBOX_27700, DATABASE_URL, secret
+from retrofit_agent.rules import RULES, rule_citation
+
+HOST = "127.0.0.1"   # never bind anything else: EPC data and a paid LLM key sit behind this server
+STATIC = Path(__file__).parent / "static"
+
+TRANSFORM_NOTE = ("EPSG:27700 to EPSG:4326 by PostGIS ST_Transform (PROJ 7.2.1, no OSTN15 grid): "
+                  "EPSG:1314 OSGB36 to WGS 84 (6), 7-parameter Helmert, about 2 m accuracy.")
+
+MEASURES = {"heat_pump": tools.assess_heat_pump, "solar_pv": tools.assess_solar_pv,
+            "wall_insulation": tools.assess_wall_insulation}
+ASK_TEMPLATES = {
+    "all": "What retrofit options (heat pump, solar PV, wall insulation) and planning constraints apply to {home}?",
+    "heat_pump": "Is {home} suitable for an air source heat pump, and which planning constraints apply?",
+    "solar_pv": "Can I put solar panels on {home}, and which planning constraints apply?",
+    "wall_insulation": "What wall insulation could {home} have, and which planning constraints apply?",
+}
+
+# GeoJSON layers. Every feature carries "cite": the id the tools cite for that record.
+_GJ = "ST_AsGeoJSON(ST_Transform({g}, 4326), 6)::json"
+# Flood zones run far outside the study area: the layer is clipped to the bbox plus 300 m (display only;
+# /api/cite returns the full record geometry).
+_CLIP = "ST_ClipByBox2D(geom, ST_Expand(ST_MakeEnvelope(%(minx)s, %(miny)s, %(maxx)s, %(maxy)s, 27700), 300))"
+LAYERS: dict[str, str] = {
+    "buildings": f"""
+        SELECT b.id, 'OSB:' || b.id AS cite, coalesce(n.homes, 0) AS homes,
+               {_GJ.format(g='b.geom')} AS geometry
+        FROM src.os_building b
+        LEFT JOIN (SELECT building_id, count(*) AS homes FROM src.home GROUP BY building_id) n
+               ON n.building_id = b.id""",
+    "conservation_areas": f"""
+        SELECT entity, 'CA:' || entity AS cite, name, reference, designation_date::text AS designated,
+               {_GJ.format(g='geom')} AS geometry
+        FROM src.conservation_area""",
+    "article4_areas": f"""
+        SELECT entity, 'A4:' || entity AS cite, name, reference, start_date::text AS start_date,
+               array_to_string(pd_rights, ', ') AS pd_rights,
+               pd_rights && %(retrofit_pd)s::text[] AS relevant_to_retrofit,
+               {_GJ.format(g='geom')} AS geometry
+        FROM src.article4_area""",
+    "listed_buildings": f"""
+        SELECT list_entry, 'NHLE:' || list_entry AS cite, name, grade, list_date::text AS listed,
+               {_GJ.format(g='geom_point')} AS geometry
+        FROM src.listed_building WHERE geom_point IS NOT NULL""",
+    "flood_zones": f"""
+        SELECT id, 'FZ:' || id AS cite, flood_zone AS zone, flood_source,
+               {_GJ.format(g=_CLIP)} AS geometry
+        FROM src.flood_zone ORDER BY flood_zone""",
+    "uprn_points": f"""
+        SELECT u.uprn::text AS uprn, 'UPRN:' || u.uprn AS cite, (h.uprn IS NOT NULL) AS home,
+               {_GJ.format(g='u.geom')} AS geometry
+        FROM src.os_uprn u LEFT JOIN src.home h ON h.uprn = u.uprn
+        WHERE u.geom && ST_MakeEnvelope(%(minx)s, %(miny)s, %(maxx)s, %(maxy)s, 27700)""",
+}
+
+_W, _S = pvgis._TO_WGS84.transform(BBOX_27700[0], BBOX_27700[1])
+_E, _N = pvgis._TO_WGS84.transform(BBOX_27700[2], BBOX_27700[3])
+BOUNDS_4326 = [[round(_W, 5), round(_S, 5)], [round(_E, 5), round(_N, 5)]]  # initial view only
+
+OS_TILE_URL = "https://api.os.uk/maps/raster/v1/zxy/Light_3857/{z}/{x}/{y}.png"
+
+
+@dataclass
+class Settings:
+    budget_usd: float | None = None      # per-process LLM spend cap; Ask is refused without one
+    show_addresses: bool = False          # private local use only
+    min_interval_s: float = 20.0          # between two Ask runs
+    max_per_hour: int = 15
+    allowed_hosts: list[str] = field(default_factory=lambda: ["127.0.0.1", "localhost"])
+    port: int = 8765
+    llm_enabled: bool | None = None       # None: key present and RETROFIT_ALLOW_LLM != "0"
+    os_api_key: str | None = None         # None: read OS_API_KEY from .env
+    precompute_verdicts: bool = True
+
+
+def _conn() -> psycopg.Connection:
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+
+
+def _feature_collection(rows: list[dict]) -> dict:
+    feats = []
+    for r in rows:
+        g = r.pop("geometry")
+        feats.append({"type": "Feature", "geometry": g, "properties": r})
+    return {"type": "FeatureCollection", "features": feats}
+
+
+# --------------------------------------------------------------------------- verdicts (tools only)
+
+class Verdicts:
+    """Tool verdict per home for each measure, plus a per-building roll-up. Computed once in the
+    background (about 40 s cold, mostly PVGIS cell lookups; seconds once those are cached)."""
+
+    def __init__(self) -> None:
+        self.status = "pending"
+        self.error: str | None = None
+        self.homes: dict[str, dict[str, str]] = {}      # measure -> {uprn: verdict}
+        self.buildings: dict[str, dict[str, Any]] = {}  # measure -> {building_id: {verdict, counts}}
+        self._lock = threading.Lock()
+
+    def start(self) -> None:
+        with self._lock:
+            if self.status in ("running", "ready"):
+                return
+            self.status = "running"
+        threading.Thread(target=self._compute, daemon=True, name="verdicts").start()
+
+    def _compute(self) -> None:
+        try:
+            with _conn() as c:
+                homes = c.execute("SELECT uprn, building_id FROM src.home").fetchall()
+
+            def one(h):
+                return h, {m: fn(h["uprn"])["result"]["suitability"] for m, fn in MEASURES.items()}
+            with ThreadPoolExecutor(8) as ex:
+                results = list(ex.map(one, homes))
+            by_home = {m: {} for m in MEASURES}
+            by_bldg: dict[str, dict[str, Counter]] = {m: {} for m in MEASURES}
+            for h, v in results:
+                for m, verdict in v.items():
+                    by_home[m][str(h["uprn"])] = verdict
+                    if h["building_id"]:
+                        by_bldg[m].setdefault(h["building_id"], Counter())[verdict] += 1
+            self.homes = by_home
+            self.buildings = {m: {b: {"verdict": next(iter(cnt)) if len(cnt) == 1 else "mixed",
+                                      "counts": dict(cnt)} for b, cnt in d.items()}
+                              for m, d in by_bldg.items()}
+            self.status = "ready"
+        except Exception as e:  # noqa: BLE001 - reported to the UI
+            self.error, self.status = f"{type(e).__name__}: {e}", "error"
+
+
+# --------------------------------------------------------------------------- Ask the AI guard
+
+class AskGuard:
+    """One run at a time, a minimum interval between runs and an hourly cap."""
+
+    def __init__(self, min_interval_s: float, max_per_hour: int) -> None:
+        self.min_interval_s, self.max_per_hour = min_interval_s, max_per_hour
+        self.started: deque[float] = deque()
+        self.busy = threading.Lock()
+        self._lock = threading.Lock()
+
+    def acquire(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            while self.started and now - self.started[0] > 3600:
+                self.started.popleft()
+            if self.started and now - self.started[-1] < self.min_interval_s:
+                wait = self.min_interval_s - (now - self.started[-1])
+                raise HTTPException(429, f"rate limited: wait {wait:.0f} s", headers={"Retry-After": f"{wait:.0f}"})
+            if len(self.started) >= self.max_per_hour:
+                raise HTTPException(429, f"rate limited: {self.max_per_hour} answers per hour reached")
+            if not self.busy.acquire(blocking=False):
+                raise HTTPException(429, "another answer is running")
+            self.started.append(now)
+
+    def release(self) -> None:
+        self.busy.release()
+
+    def state(self) -> dict:
+        now = time.monotonic()
+        last = self.started[-1] if self.started else None
+        return {"min_interval_s": self.min_interval_s, "max_per_hour": self.max_per_hour,
+                "used_last_hour": sum(1 for t in self.started if now - t <= 3600),
+                "wait_s": max(0.0, round(self.min_interval_s - (now - last), 1)) if last else 0.0}
+
+
+# --------------------------------------------------------------------------- redaction
+
+def _redact(obj: Any, show_addresses: bool) -> Any:
+    """Default: drop address/postcode fields and "Address:" facts, then pseudonymize every string
+    (a known EPC address becomes "UPRN n", a postcode "<postcode>")."""
+    if show_addresses:
+        return obj
+    out = privacy._drop_address_fields(copy.deepcopy(obj))
+
+    def strip(o):
+        if isinstance(o, dict):
+            return {k: strip(v) for k, v in o.items()}
+        if isinstance(o, list):
+            return [strip(v) for v in o if not (isinstance(v, dict) and str(v.get("claim", "")).startswith("Address:"))]
+        return o
+    return json.loads(privacy.pseudonymize(json.dumps(strip(out), default=str)))
+
+
+def _label(uprn: int, address: str | None, show: bool) -> str:
+    return f"{address} (UPRN {uprn})" if show and address else f"UPRN {uprn}"
+
+
+# --------------------------------------------------------------------------- app
+
+class SearchIn(BaseModel):
+    q: str = Field(min_length=1, max_length=120)
+
+
+class AskIn(BaseModel):
+    uprn: int
+    measure: str = "all"
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    s = settings or Settings()
+    if s.budget_usd is not None:
+        llm.set_budget(s.budget_usd)
+    llm_enabled = s.llm_enabled if s.llm_enabled is not None else (
+        secret("OPENROUTER_API_KEY") is not None and os.environ.get("RETROFIT_ALLOW_LLM") != "0")
+    os_key = s.os_api_key if s.os_api_key is not None else secret("OS_API_KEY")
+    verdicts, guard = Verdicts(), AskGuard(s.min_interval_s, s.max_per_hour)
+    origins = {f"http://{h}:{s.port}" for h in s.allowed_hosts}
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        if s.precompute_verdicts:
+            verdicts.start()
+        yield
+
+    app = FastAPI(title="retrofit-constraints-agent map", docs_url=None, redoc_url=None, openapi_url=None,
+                  lifespan=lifespan)
+    app.state.settings, app.state.verdicts, app.state.guard = s, verdicts, guard
+    # Host header check: blocks DNS-rebinding pages from reaching this server through a browser.
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=s.allowed_hosts)
+
+    @app.middleware("http")
+    async def same_origin_posts(request: Request, call_next):
+        # A POST must come from this page: no foreign Origin, and a custom header that cross-site pages
+        # can only send after a CORS preflight, which this server never approves.
+        if request.method not in ("GET", "HEAD"):
+            origin = request.headers.get("origin")
+            if (origin and origin not in origins) or request.headers.get("x-retrofit-ui") != "1":
+                return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
+        return await call_next(request)
+
+    # ------------------------------------------------------------------ static + config
+
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+    @app.get("/")
+    def index():
+        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/config")
+    def config():
+        return {"basemaps": ["osm"] + (["os"] if os_key else []),
+                "show_addresses": s.show_addresses,
+                "llm": {"enabled": llm_enabled, "budget_usd": s.budget_usd,
+                        "spent_usd": round(llm._budget["spent"], 6), "models": llm.MODELS,
+                        "rate": guard.state()},
+                "measures": list(MEASURES), "transform": TRANSFORM_NOTE, "bounds": BOUNDS_4326}
+
+    @app.get("/api/sources")
+    def sources():
+        with _conn() as c:
+            ds = c.execute("SELECT dataset, publisher, source_url, retrieved::text, licence, n_features "
+                           "FROM src.dataset ORDER BY dataset").fetchall()
+        out = [{"name": "OpenStreetMap (basemap tiles)", "licence": "ODbL; © OpenStreetMap contributors",
+                "url": "https://www.openstreetmap.org/copyright"}]
+        if os_key:
+            out.append({"name": "OS Maps API, Light_3857 (basemap tiles, proxied)",
+                        "licence": "Contains OS data © Crown copyright and database rights 2026",
+                        "url": "https://osdatahub.os.uk/"})
+        for d in ds:
+            note = ""
+            if d["dataset"] == "flood-zone":
+                note = "licence not verified by hand (DATA_LICENCES.md)"
+            if d["dataset"] == "epc-domestic":
+                note = ("address fields: © Ordnance Survey and Royal Mail Group Limited, all rights reserved"
+                        if s.show_addresses else "addresses not shown")
+            out.append({"name": f"{d['publisher']} [{d['dataset']}]", "licence": d["licence"],
+                        "url": d["source_url"], "retrieved": d["retrieved"], "features": d["n_features"],
+                        "note": note})
+        out += [{"name": "PVGIS v5.3 PVcalc (EU JRC), 1 kWp at 100 m grid cell centres",
+                 "licence": "Commission reuse policy", "url": "https://re.jrc.ec.europa.eu/pvg_tools/",
+                 "note": "licence not verified by hand (DATA_LICENCES.md)"},
+                {"name": "Rule summaries (RULE: ids)", "licence": "project text; links to legislation.gov.uk (OGL)",
+                 "url": "https://www.legislation.gov.uk/"},
+                {"name": "MapLibre GL JS 5.24.1", "licence": "BSD-3-Clause",
+                 "url": "https://github.com/maplibre/maplibre-gl-js"}]
+        return {"sources": out, "transform": TRANSFORM_NOTE}
+
+    # ------------------------------------------------------------------ layers + verdicts
+
+    @app.get("/api/layers/{name}")
+    def layer(name: str):
+        if name not in LAYERS:
+            raise HTTPException(404, "unknown layer")
+        minx, miny, maxx, maxy = BBOX_27700
+        args = {"retrofit_pd": sorted(tools.RETROFIT_PD_CODES), "minx": minx, "miny": miny, "maxx": maxx, "maxy": maxy}
+        with _conn() as c:
+            rows = c.execute(LAYERS[name], args).fetchall()
+        return _feature_collection(rows)
+
+    @app.get("/api/verdicts")
+    def get_verdicts():
+        if verdicts.status == "pending":
+            verdicts.start()
+        body = {"status": verdicts.status, "error": verdicts.error}
+        if verdicts.status == "ready":
+            body |= {"homes": verdicts.homes, "buildings": verdicts.buildings}
+        return body
+
+    # ------------------------------------------------------------------ building / home / search
+
+    @app.get("/api/building/{building_id}")
+    def building(building_id: str):
+        with _conn() as c:
+            b = c.execute("SELECT id FROM src.os_building WHERE id = %s", (building_id,)).fetchone()
+            if not b:
+                raise HTTPException(404, "unknown building")
+            rows = c.execute("""
+                SELECT h.uprn, h.address, e.dwelling_type, e.floor_area_m2::float AS floor_area_m2
+                FROM src.home h JOIN src.epc_certificate e USING (certificate_number)
+                WHERE h.building_id = %s ORDER BY h.uprn""", (building_id,)).fetchall()
+        homes = [{"uprn": r["uprn"], "label": _label(r["uprn"], r["address"], s.show_addresses),
+                  "dwelling_type": r["dwelling_type"], "floor_area_m2": r["floor_area_m2"]} for r in rows]
+        if s.show_addresses:  # natural order by address when addresses are shown
+            homes.sort(key=lambda h: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", h["label"])])
+        return {"building_id": building_id, "cite": f"OSB:{building_id}", "homes": homes}
+
+    @app.get("/api/home/{uprn}")
+    def home(uprn: int):
+        try:
+            k = tools.get_planning_constraints(uprn)
+        except ValueError:
+            raise HTTPException(404, "not a home in the study area") from None
+        p = tools.get_home_profile(uprn)
+        a = {m: fn(uprn) for m, fn in MEASURES.items()}
+        cites: dict[str, dict] = {}
+        for out in (k, p, *a.values()):
+            cites.update(out["citations"])
+        r = p["result"]
+        body = {"uprn": uprn, "label": _label(uprn, r["address"], s.show_addresses),
+                "building_id": (r.get("building") or {}).get("os_building_id"),
+                "constraints": {"result": k["result"], "facts": k["facts"]},
+                "profile": {"facts": p["facts"], "epc": r["epc"], "building": r.get("building")},
+                "assessments": {m: {"result": o["result"], "facts": o["facts"]} for m, o in a.items()},
+                "citations": cites}
+        return _redact(body, s.show_addresses)
+
+    @app.post("/api/search")
+    def search(body: SearchIn):
+        q = body.q.strip()
+        with _conn() as c:
+            if re.fullmatch(r"\d{4,12}", q):
+                rows = c.execute("SELECT uprn, address, building_id FROM src.home WHERE uprn::text LIKE %s "
+                                 "ORDER BY uprn LIMIT 20", (q + "%",)).fetchall()
+            else:
+                # Each word must start a word in the address; a number must match whole ("14" is not "114").
+                words = [w for w in re.split(r"[\s,]+", q) if w][:8]
+                pats = [r"\m" + re.escape(w) + (r"\M" if w[0].isdigit() else "") for w in words]
+                rows = c.execute(
+                    "SELECT uprn, address, building_id FROM src.home WHERE "
+                    + " AND ".join(["address ~* %s"] * len(pats))
+                    + " ORDER BY (lower(address) = lower(%s)) DESC, street,"
+                      " NULLIF(regexp_replace(address, '\\D.*$', ''), '')::int NULLS LAST, address LIMIT 20",
+                    [*pats, q]).fetchall()
+        return {"results": [{"uprn": r["uprn"], "label": _label(r["uprn"], r["address"], s.show_addresses),
+                             "building_id": r["building_id"]} for r in rows]}
+
+    # ------------------------------------------------------------------ citations -> map features
+
+    @app.get("/api/cite/{cid:path}")
+    def cite(cid: str):
+        kind, _, key = cid.partition(":")
+        sql = {
+            "CA": ("SELECT name, reference, designation_date::text AS designated, {g} AS geometry "
+                   "FROM src.conservation_area WHERE entity::text = %s", "geom"),
+            "A4": ("SELECT name, reference, start_date::text, array_to_string(pd_rights, ', ') AS pd_rights, "
+                   "{g} AS geometry FROM src.article4_area WHERE entity::text = %s", "geom"),
+            "NHLE": ("SELECT name, grade, list_date::text AS listed, hyperlink AS url, {g} AS geometry "
+                     "FROM src.listed_building WHERE list_entry::text = %s", "coalesce(geom_point, geom)"),
+            "FZ": ("SELECT flood_zone AS zone, flood_source, origin, {g} AS geometry FROM src.flood_zone "
+                   "WHERE id = %s", "geom"),
+            "OSB": ("SELECT featcode, {g} AS geometry FROM src.os_building WHERE id = %s", "geom"),
+            "UPRN": ("SELECT 'OS Open UPRN' AS source, u.uprn, (h.uprn IS NOT NULL) AS home_with_epc, "
+                     "{g} AS geometry FROM src.os_uprn u LEFT JOIN src.home h USING (uprn) "
+                     "WHERE u.uprn::text = %s", "u.geom"),
+            "EPC": ("SELECT h.uprn, e.registration_date::text, {g} AS geometry FROM src.home h "
+                    "JOIN src.epc_certificate e USING (certificate_number) WHERE h.certificate_number = %s",
+                    "h.geom"),
+        }
+        meta: dict[str, Any] = {}
+        geometry = None
+        if kind in sql:
+            q, g = sql[kind]
+            with _conn() as c:
+                row = c.execute(q.format(g=_GJ.format(g=g)), (key,)).fetchone()
+            if not row:
+                raise HTTPException(404, "unknown record")
+            geometry = row.pop("geometry")
+            meta = row
+        elif kind == "RULE":
+            if key not in RULES:
+                raise HTTPException(404, "unknown rule")
+            meta = rule_citation(key)
+        elif kind == "PDR":
+            with _conn() as c:
+                meta = c.execute("SELECT reference, name FROM src.pd_right WHERE reference = %s", (key,)).fetchone() or {}
+        elif kind == "DS":
+            with _conn() as c:
+                meta = c.execute("SELECT dataset, publisher, source_url AS url, retrieved::text, licence "
+                                 "FROM src.dataset WHERE dataset = %s", (key.split("@")[0],)).fetchone() or {}
+        elif kind != "PVGIS":
+            raise HTTPException(404, "unknown citation kind")
+        return _redact({"id": cid, "kind": kind, "geometry": geometry, "meta": meta}, s.show_addresses)
+
+    # ------------------------------------------------------------------ Ask the AI
+
+    @app.post("/api/ask")
+    def ask(body: AskIn):
+        if body.measure not in ASK_TEMPLATES:
+            raise HTTPException(422, "unknown measure")
+        if not llm_enabled:
+            raise HTTPException(503, "LLM disabled: OPENROUTER_API_KEY not set or RETROFIT_ALLOW_LLM=0")
+        if s.budget_usd is None:
+            raise HTTPException(403, "no LLM budget set: start with  make web BUDGET=0.20")
+        with _conn() as c:
+            if not c.execute("SELECT 1 FROM src.home WHERE uprn = %s", (body.uprn,)).fetchone():
+                raise HTTPException(404, "not a home in the study area")
+        if llm._budget["limit"] is not None and llm._budget["spent"] >= llm._budget["limit"]:
+            raise HTTPException(402, f"LLM budget ${s.budget_usd} used up; restart with a new BUDGET")
+        guard.acquire()
+        try:
+            run = agent.answer(ASK_TEMPLATES[body.measure].format(home=f"UPRN {body.uprn}"))
+        except llm.BudgetExceeded as e:
+            raise HTTPException(402, str(e)) from None
+        except llm.PrivacyViolation as e:
+            raise HTTPException(500, str(e)) from None
+        except llm.LLMUnavailable as e:
+            raise HTTPException(503, str(e)) from None
+        finally:
+            guard.release()
+        cites: dict[str, dict] = {}
+        for out in run.tool_outputs:
+            cites.update(out.get("citations") or {})
+        resp = {"run_id": run.run_id, "question_sent": run.question_sent, "claims": run.claims,
+                "unsupported": run.unsupported, "stripped_ids": run.stripped_ids,
+                "grounding_issues": run.grounding_issues, "caveat": agent.CAVEAT,
+                "tools": [c["name"] for c in run.tool_calls],
+                "citations": {i: cites.get(i, {}) for c in run.claims for i in c["ids"]},
+                "cost_usd": run.usage.get("cost_usd"), "llm_calls": run.usage.get("calls"),
+                "cached_calls": run.usage.get("cached"),
+                "session_spent_usd": round(llm._budget["spent"], 6), "budget_usd": s.budget_usd,
+                "rate": guard.state()}
+        return _redact(resp, s.show_addresses)
+
+    # ------------------------------------------------------------------ OS Maps API proxy
+
+    app.state.http = httpx.Client(timeout=20)   # replaced by a fake in tests
+
+    @app.get("/tiles/os/{z}/{x}/{y}.png")
+    def os_tile(z: int, x: int, y: int):
+        if not os_key:
+            raise HTTPException(404, "OS basemap not configured (OS_API_KEY not in .env)")
+        if not (7 <= z <= 16 and 0 <= x < 2 ** z and 0 <= y < 2 ** z):  # OS OpenData zoom range
+            raise HTTPException(404, "tile out of range")
+        try:
+            r = app.state.http.get(OS_TILE_URL.format(z=z, x=x, y=y), params={"key": os_key})
+        except httpx.HTTPError:
+            raise HTTPException(502, "OS tile request failed") from None  # no URL: it holds the key
+        if r.status_code != 200:
+            raise HTTPException(502, f"OS tile request failed ({r.status_code})")
+        return Response(r.content, media_type=r.headers.get("content-type", "image/png"),
+                        headers={"Cache-Control": "private, max-age=86400"})
+
+    return app
+
+
+def serve(settings: Settings) -> None:
+    import uvicorn
+    uvicorn.run(create_app(settings), host=HOST, port=settings.port, log_level="info")
