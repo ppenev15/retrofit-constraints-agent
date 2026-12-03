@@ -174,10 +174,13 @@ def get_planning_constraints(uprn: int) -> dict:
     """Conservation area, Article 4, listed building and flood zone status at the home's UPRN point.
 
     Each polygon category is 'applies' (with record ids), 'near_boundary' or 'none_found' (citing the
-    dataset checked). near_boundary: the UPRN point is within NEAR_BOUNDARY_M of the designation's edge
-    (flood zones: of the dissolved zone extent), so it is reported as "on the boundary - check" with the
-    distance and the side the data puts it on, never as a clean in/out (RULE:NEAR-BOUNDARY). Records
-    whose edge is near sit in `near_boundary`; `records` holds only clear hits. Listed status is
+    dataset checked). near_boundary: the UPRN point is within NEAR_BOUNDARY_M of the designation's edge,
+    so it is reported as "on the boundary - check" with the distance and the side the data puts it on,
+    never as a clean in/out (RULE:NEAR-BOUNDARY). CA/A4: records whose edge is near sit in
+    `near_boundary`; `records` holds only clear hits. Flood: the status and zone always come from the
+    EA records at the point; a near edge of the dissolved Zone 2 / Zone 3 extents ADDS `edges`,
+    `near_boundary` (the records forming that edge) and a summary such as
+    "Flood Zone 3 (4.0 m inside the Zone 2 edge - check)". Listed status is
     matched by address/polygon, not by boundary distance, so it has no near_boundary state.
     """
     ev = Evidence()
@@ -320,37 +323,44 @@ def get_planning_constraints(uprn: int) -> dict:
                 "source": "Environment Agency Flood Map for Planning (Rivers and Sea)",
                 "flood_zone": r["flood_zone"], "flood_source": r["flood_source"], "origin": r["origin"]})
 
-        e2, e3 = ext.get("FZ2"), ext.get("FZ3")
-        near_edge = (e2 if e2 and e2["edge_m"] <= x_m else
-                     e3 if e3 and e2 and e2["inside"] and e3["edge_m"] <= x_m else None)
+        # The zone is always the one the EA records give at the point. A near edge ADDS a check note
+        # (RULE:NEAR-BOUNDARY); it never replaces the zone. Every extent edge within x_m is reported:
+        # "FZ2" = the Zone 2 extent (which includes Zone 3), "FZ3" = the Zone 3 extent.
+        edges = [{"edge": z, "distance_m": round(ext[z]["edge_m"], 1),
+                  "side": "inside" if ext[z]["inside"] else "outside"}
+                 for z in ("FZ2", "FZ3") if z in ext and ext[z]["edge_m"] <= x_m]
         cur.execute(f"SELECT id, flood_zone, flood_source, origin FROM src.flood_zone "
                     f"WHERE ST_Intersects(geom, {pt}) ORDER BY flood_zone DESC, id", {"u": uprn})
         rows = cur.fetchall()
-        if near_edge:
-            zone_edge = "FZ2" if near_edge is e2 else "FZ3"
-            # cite the records forming that edge near the home (and, at the Zone 3 edge, the Zone 2 at the point)
-            cur.execute(f"SELECT id, flood_zone, flood_source, origin FROM src.flood_zone "
-                        f"WHERE ST_DWithin(geom, {pt}, %(x)s) AND (%(z)s = 'FZ2' OR flood_zone = 'FZ3') "
-                        f"ORDER BY flood_zone DESC, id", {"u": uprn, "x": x_m, "z": zone_edge})
-            recs = [{"id": fz_cite(r), "zone": r["flood_zone"]} for r in cur.fetchall()]
-            side = "inside" if near_edge["inside"] else "outside"
-            out["flood_zone"] = {
-                "status": "near_boundary", "edge": zone_edge, "distance_m": round(near_edge["edge_m"], 1),
-                "side": side, "zone": "1 or 2" if zone_edge == "FZ2" else "2 or 3", "near_boundary": recs}
-            lead = ("" if zone_edge == "FZ2" else "In Environment Agency Flood Zone 2 at least; ")
-            ev.fact(f"{lead}On the boundary of Environment Agency Flood Zone {zone_edge[-1]} - check: "
-                    f"{near_edge['edge_m']:.1f} m from its edge ({side} it in the data)",
-                    *[r["id"] for r in recs], u, ev.rule("NEAR-BOUNDARY"))
-        elif rows:
+        if rows:
             top = rows[0]["flood_zone"]
             recs = [{"id": fz_cite(r), "zone": r["flood_zone"]} for r in rows]
-            out["flood_zone"] = {"status": "applies", "zone": top, "records": recs}
-            ev.fact(f"In Environment Agency Flood Zone {top[-1]} ({rows[0]['flood_source']})",
-                    *[x["id"] for x in recs if x["zone"] == top], u)
+            fz = {"status": "applies", "zone": top, "records": recs}
+            zone_cites, zone_n = [x["id"] for x in recs if x["zone"] == top], top[-1]
         else:
             ds = _dataset_cite(ev, cur, "flood-zone")
-            out["flood_zone"] = {"status": "none_found", "zone": "1 (not in Flood Zone 2 or 3)", "checked": ds}
-            ev.fact("Not in Environment Agency Flood Zone 2 or 3 in the dataset checked", ds, u)
+            fz = {"status": "none_found", "zone": "1 (not in Flood Zone 2 or 3)", "checked": ds}
+            zone_cites, zone_n = [ds], "1"
+        if edges:
+            # cite the records forming the near edge (any record at the Zone 2 edge, Zone 3 records otherwise)
+            z = "FZ2" if any(e["edge"] == "FZ2" for e in edges) else "FZ3"
+            cur.execute(f"SELECT id, flood_zone, flood_source, origin FROM src.flood_zone "
+                        f"WHERE ST_DWithin(geom, {pt}, %(x)s) AND (%(z)s = 'FZ2' OR flood_zone = 'FZ3') "
+                        f"ORDER BY flood_zone DESC, id", {"u": uprn, "x": x_m, "z": z})
+            near = [{"id": fz_cite(r), "zone": r["flood_zone"]} for r in cur.fetchall()]
+            note = "; ".join(f"{e['distance_m']:.1f} m {e['side']} the Zone {e['edge'][-1]} edge" for e in edges)
+            fz.update({"near_boundary": near, "edges": edges, "summary": f"Flood Zone {zone_n} ({note} - check)"})
+            head = (f"In Environment Agency Flood Zone {zone_n} ({rows[0]['flood_source']}) in the data" if rows
+                    else "Environment Agency Flood Zone 1 in the data (not in Flood Zone 2 or 3)")
+            ev.fact(f"{head}, on the boundary - check: {note}",
+                    *dict.fromkeys(zone_cites + [r["id"] for r in near]), u, ev.rule("NEAR-BOUNDARY"))
+        elif rows:
+            fz["summary"] = f"Flood Zone {zone_n}"
+            ev.fact(f"In Environment Agency Flood Zone {zone_n} ({rows[0]['flood_source']})", *zone_cites, u)
+        else:
+            fz["summary"] = "Flood Zone 1"
+            ev.fact("Not in Environment Agency Flood Zone 2 or 3 in the dataset checked", *zone_cites, u)
+        out["flood_zone"] = fz
     return ev.out(out)
 
 
@@ -435,10 +445,11 @@ def assess_heat_pump(uprn: int) -> dict:
                 "confirm with Oxford City Council", *ca, ev.rule("GPDO-P14"))
     elif can := _near(k, "conservation_area"):
         _near_fact(ev, k, can, "a conservation area, where heat pump PD conditions are tighter", "GPDO-P14")
-    if fz := _ids(k, "flood_zone"):
+    if fzn := _near(k, "flood_zone"):
+        _near_fact(ev, k, _ids(k, "flood_zone") + [i for i in fzn if i not in _ids(k, "flood_zone")],
+                   "a flood zone; mount the outdoor unit above expected flood level", "FLOOD-KIT")
+    elif fz := _ids(k, "flood_zone"):
         ev.fact("Flood zone: mount the outdoor unit above expected flood level", *fz, ev.rule("FLOOD-KIT"))
-    elif fzn := _near(k, "flood_zone"):
-        _near_fact(ev, k, fzn, "a flood zone; mount the outdoor unit above expected flood level", "FLOOD-KIT")
     return ev.out({"uprn": uprn, "measure": "air_source_heat_pump", "suitability": verdict,
                    "boundary_check": _boundary_check(k)})
 
@@ -499,10 +510,11 @@ def assess_solar_pv(uprn: int) -> dict:
                 "confirm with Oxford City Council", *ca, ev.rule("GPDO-P14"))
     elif can := _near(k, "conservation_area"):
         _near_fact(ev, k, can, "a conservation area, where PD for solar is tighter", "GPDO-P14")
-    if fz := _ids(k, "flood_zone"):
+    if fzn := _near(k, "flood_zone"):
+        _near_fact(ev, k, _ids(k, "flood_zone") + [i for i in fzn if i not in _ids(k, "flood_zone")],
+                   "a flood zone; put inverter/battery above expected flood level", "FLOOD-KIT")
+    elif fz := _ids(k, "flood_zone"):
         ev.fact("Flood zone: put inverter/battery above expected flood level", *fz, ev.rule("FLOOD-KIT"))
-    elif fzn := _near(k, "flood_zone"):
-        _near_fact(ev, k, fzn, "a flood zone; put inverter/battery above expected flood level", "FLOOD-KIT")
     result["suitability"] = verdict
     return ev.out(result)
 

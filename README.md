@@ -143,30 +143,40 @@ step). It serves on 127.0.0.1 only, and there is no host option.
 
 ### Near-boundary rule (`RULE:NEAR-BOUNDARY`)
 
-A home whose UPRN point is within `NEAR_BOUNDARY_M` (config.py, default **5 m, to be confirmed by the
-owner**, override with `RETROFIT_NEAR_BOUNDARY_M`) of the edge of a flood zone, conservation area or
+A home whose UPRN point is within `NEAR_BOUNDARY_M` (config.py, **5 m, confirmed by the owner**,
+override with `RETROFIT_NEAR_BOUNDARY_M`) of the edge of a flood zone, conservation area or
 Article 4 area is reported as **"on the boundary – check"**. The report gives the distance and the side
 the data puts the home on, never a clean in/out. The UPRN point, the boundary data and the transform
 each carry metre-level error: switching to OSTN15 alone moved 2 homes 1.0 m out of Flood Zone 2.
 
-- **Tools**: `get_planning_constraints` returns `status: near_boundary`, or `applies` when another
-  designation of the same kind clearly applies, with a `near_boundary` list (id, distance, side). The
-  fact reads "On the boundary of … – check: 2.9 m from its edge (inside it in the data)" and cites the
-  record and `RULE:NEAR-BOUNDARY`. Flood edges are measured on the dissolved zone extents
-  (`src.flood_extent`), because EA records are tiles whose edges can be internal seams.
-- **Assessments** assume a boundary designation *may* apply, so verdicts stay cautious. For example, a
+- **The note adds to the result, never replaces it.**
+  - Flood: the status and zone always come from the EA records at the point (`applies` FZ2/FZ3 or
+    `none_found` = Zone 1). Any Zone 2 or Zone 3 extent edge within the distance is added as `edges`
+    (edge, distance, side), `near_boundary` (the records forming that edge) and a `summary` such as
+    "Flood Zone 3 (4.0 m inside the Zone 2 edge; 2.0 m inside the Zone 3 edge - check)". Edges are
+    measured on the dissolved zone extents (`src.flood_extent`), because EA records are tiles whose
+    edges can be internal seams.
+  - Conservation area / Article 4: a `near_boundary` list (id, distance, side) beside any clear hits;
+    status `near_boundary` when every hit of that kind is near its edge. The fact reads "On the
+    boundary of … – check: 2.9 m from its edge (inside it in the data)".
+  - Facts cite the records and `RULE:NEAR-BOUNDARY`.
+- **Assessments** assume a boundary designation *may* apply (confirmed by the owner, including homes
+  just outside it), so verdicts stay cautious. For example, a
   home 4.4 m outside the Jericho Article 4 area still gets "needs planning permission" for solar, with a
   boundary-check fact and `boundary_check: ["article_4"]`.
 - **Panel**: a dashed "on the boundary – check" tag on the constraint row and on each affected measure
   card. **Map**: dashed outline (see Map styling).
 - **AI answers**: the facts reach the model with their ids, and the answer prompt says to state them as
   "on the boundary – check". Code drops any claim that cites a near-boundary record without saying
-  "boundary", so the answer can't state a clean in/out.
+  "boundary", so the answer can't state a clean in/out. For flood, once a zone edge is near, that
+  covers every flood id of the home (the zone at the point too).
 - `make boundary-report` lists the affected homes before and after, by UPRN only, in
   `data/reports/near_boundary.csv`. At 5 m that is 34 homes (36 rows): 30 at flood-zone edges, 2 at a
-  conservation-area edge and 3 at the Jericho Article 4 edge (some homes are near more than one). Of
-  these, 4 move from a clean "not in a flood zone" to a check. In the eval, only street question q028
-  is affected: two of its drafted Flood Zone 3 homes are now on the Zone 3 boundary.
+  conservation-area edge and 3 at the Jericho Article 4 edge (some homes are near more than one). Each
+  row gives the zone or designation the home is in plus the near-edge note, e.g. "Flood Zone 2 ->
+  Flood Zone 2 (2.0 m outside the Zone 3 edge - check)". No home changes zone; 4 Zone 1 homes gain a
+  check. Eval q028's two drafted Flood Zone 3 homes stay Flood Zone 3 (with a Zone 3 edge check note).
+- Limits of the method are under Known limitations.
 
 ### Public demo mode (synthetic EPC)
 
@@ -305,6 +315,13 @@ examples, screenshots and write-ups must never pair an address with EPC data or 
   ground here. Shading from nearby buildings is not modelled either way.
 - **Article 4 codes** come from planning.data.gov.uk's mapping of older directions (1993, 2011) onto
   current GPDO classes.
+- **Boundary distances are measured from the UPRN point** (OS Open UPRN, one point per address), not
+  from the building or plot. Planning designations apply to the whole site, so a home whose point is
+  just outside a conservation area or Article 4 area may still be within it if part of the plot is.
+  The near-boundary rule (`NEAR_BOUNDARY_M`, 5 m) flags these as "on the boundary – check" rather than
+  deciding. A plot-level check would need plot or building outlines from OS MasterMap Topography
+  (premium data, not used here). OS Open Map Local, which is used, merges terraces into single
+  footprints, so it cannot separate one home's building from its neighbours'.
 - Only homes with an EPC are in scope (addresses come from EPC records).
 
 Data sources and licences: see [DATA_LICENCES.md](DATA_LICENCES.md).

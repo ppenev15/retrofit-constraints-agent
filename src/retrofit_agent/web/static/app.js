@@ -333,14 +333,15 @@ async function loadHome(uprn, fly = false) {
   const rows = Object.entries(CONSTRAINT_NAMES).map(([key, name]) => {
     const c = k[key] || {};
     const ids = c.records ? c.records.map((r) => r.id) : (c.checked ? [c.checked] : []);
-    const txt = c.status === "applies"
-      ? (key === "flood_zone" ? `Zone ${String(c.zone).replace("FZ", "")}` : c.records.map((r) => r.name).join("; "))
+    // flood: always the zone the data puts the home in; a near edge is added beside it
+    const txt = key === "flood_zone" ? `Zone ${c.status === "applies" ? String(c.zone).replace("FZ", "") : "1 (none found)"}`
+      : c.status === "applies" ? c.records.map((r) => r.name).join("; ")
       : c.status === "near_boundary" ? null : "none found";
     // RULE:NEAR-BOUNDARY: never a clean in/out within NEAR_BOUNDARY_M of an edge
-    const near = c.status !== "near_boundary" && !c.near_boundary ? null
+    const near = !c.near_boundary || !c.near_boundary.length ? null
       : key === "flood_zone"
         ? [el("span", { class: "bnd-tag" }, "on the boundary – check"),
-           ` Flood Zone ${c.edge.slice(-1)} edge ${c.distance_m} m away (${c.side} it in the data; zone ${c.zone}) `,
+           ` ${c.edges.map((e) => `${e.distance_m} m ${e.side} the Zone ${e.edge.slice(-1)} edge`).join("; ")} `,
            chips([...c.near_boundary.map((r) => r.id), "RULE:NEAR-BOUNDARY"])]
         : c.near_boundary.map((r) => [el("span", { class: "bnd-tag" }, "on the boundary – check"),
            ` ${r.name}: edge ${r.distance_m} m away (${r.side} it in the data) `, chips([r.id, "RULE:NEAR-BOUNDARY"]), " "]);

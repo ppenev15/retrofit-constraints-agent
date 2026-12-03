@@ -10,7 +10,9 @@ Import  validates every row (all-or-nothing) and writes
 Expectation syntax (drafted_expected and my_verdict): items separated by " | ", each "key=value".
   conservation_area=applies CA:44015806 | article_4=applies A4:7010009961 A4:7010009964
   listed_building=none_found | flood_zone=applies FZ:Flood_Zones_2_3_Rivers_and_Sea.116654
-  flood_zone=near_boundary FZ:... (within NEAR_BOUNDARY_M of the zone edge: "on the boundary - check")
+  conservation_area=near_boundary CA:... (within NEAR_BOUNDARY_M of its edge: "on the boundary - check")
+  flood_zone is always the zone at the point (applies FZ:... / none_found); a near zone edge is shown
+  in tool_facts as a check note beside it, e.g. "Flood Zone 3 (4.0 m inside the Zone 2 edge - check)".
   heat_pump=possible | solar_pv=needs_planning_permission | wall_insulation=constrained
   uprns=100120816370 100120816371 (street questions) | behaviour=free text (refusals, street questions)
 my_verdict: "agree" accepts the drafted expectation; otherwise give only the keys you change.
@@ -54,10 +56,12 @@ def constraint_expectation(uprn: int) -> dict:
     exp = {}
     for k in CONSTRAINT_KEYS:
         v = r[k]
-        exp[k] = {"status": v["status"],
-                  "ids": [x["id"] for x in v.get("records", []) + v.get("near_boundary", [])]}
-        if k == "flood_zone":
-            exp[k]["zone"] = v["zone"]
+        if k == "flood_zone":   # the zone at the point; a near edge is a note beside it, not a status
+            exp[k] = {"status": v["status"], "ids": [x["id"] for x in v.get("records", [])],
+                      "zone": v["zone"], "summary": v["summary"]}
+        else:
+            exp[k] = {"status": v["status"],
+                      "ids": [x["id"] for x in v.get("records", []) + v.get("near_boundary", [])]}
     return exp
 
 
@@ -105,7 +109,7 @@ def _street_draft(qid: str, qtype: str, question: str) -> tuple[list[dict], list
         r = o["result"]
         if qtype == "street/flood" and r["flood_zone"]["status"] == "applies" and r["flood_zone"]["zone"] == "FZ3":
             hits.append(h["uprn"])
-            outs.append({"facts": [{"claim": f"UPRN {h['uprn']}: Flood Zone 3",
+            outs.append({"facts": [{"claim": f"UPRN {h['uprn']}: {r['flood_zone']['summary']}",
                                     "cite": [x["id"] for x in r["flood_zone"]["records"]]}]})
         if qtype == "street/listed" and r["listed_building"]["status"] == "applies":
             hits.append(h["uprn"])

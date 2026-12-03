@@ -26,7 +26,7 @@ SRID = 27700
 
 # Near-boundary rule: a home whose UPRN point is within this distance of the edge of a flood zone,
 # conservation area or Article 4 area is reported as "on the boundary - check" (with the distance),
-# never as a clean in/out. Default 5 m: TO BE CONFIRMED by the owner. Override: RETROFIT_NEAR_BOUNDARY_M.
+# never as a clean in/out. 5 m: confirmed by the owner 2026-12-03. Override: RETROFIT_NEAR_BOUNDARY_M.
 NEAR_BOUNDARY_M = float(os.environ.get("RETROFIT_NEAR_BOUNDARY_M", "5"))
 
 # Web map flood display (not used by the tools): EA flood zones fetched for the study bbox + 2.5 km and

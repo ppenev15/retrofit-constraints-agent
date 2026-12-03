@@ -7,8 +7,8 @@
 4. Code validates every claim (no LLM): each id must have been returned by a tool, and a claim that
    mentions a constraint must cite a record of that kind. Invalid ids are stripped; a claim left with
    no valid id, or failing the constraint rule, is dropped and listed as "unsupported". A claim citing
-   a designation the home is on the boundary of (status near_boundary) must say "boundary", or it is
-   dropped: a near-boundary designation is never stated as a clean in/out (RULE:NEAR-BOUNDARY).
+   a designation the home is on the boundary of (a near_boundary entry; for flood, any flood id once a
+   zone edge is near) must say "boundary", or it is dropped: a near-boundary designation is never stated as a clean in/out (RULE:NEAR-BOUNDARY).
 5. Code renders the kept claims as text; the sentence-level grounding checker runs on that text as a
    second line of defence.
 
@@ -50,8 +50,10 @@ copied exactly (e.g. CA:44015795, EPC:0000-0000-0000-0000-0000, RULE:LBC, DS:flo
 - Article 4 records with "relevant_to_retrofit": false (e.g. the city-wide HMO direction) may be listed
   as constraints but must not be used to justify a retrofit verdict.
 - Do not write caveats, disclaimers or "confirm with the council" advice: the app adds a fixed caveat.
-  Exception: a constraint with status "near_boundary" must be stated as "on the boundary - check", with
+  Exception: a constraint with "near_boundary" entries must be stated as "on the boundary - check", with
   its distance, citing its record id and RULE:NEAR-BOUNDARY; never say the home is clearly in or out.
+  For a flood zone, give the zone the data puts the home in and the near edge, e.g. "Flood Zone 3, on
+  the boundary - check: 4.0 m inside the Zone 2 edge".
 - If the home was not found or the question is out of scope, say so in one claim citing the DS: or
   UPRN: id you have; if you have no id at all, submit no claims.
 - Sections: "verdict" (one or two per measure) and "constraints". Keep it short."""

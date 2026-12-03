@@ -34,13 +34,18 @@ def test_every_home_constraints_are_cited():
             if v["status"] == "applies":
                 assert v["records"] and all(r["id"].startswith(p) for r in v["records"])
             elif v["status"] == "near_boundary":
-                assert k != "listed_building" and "records" not in v
+                assert k in ("conservation_area", "article_4") and "records" not in v
                 assert v["near_boundary"] and all(r["id"].startswith(p) for r in v["near_boundary"])
                 assert "RULE:NEAR-BOUNDARY" in out["citations"]
             else:
                 assert v["status"] == "none_found" and v["checked"].startswith("DS:")
             for r in v.get("near_boundary", []):
                 assert r["id"].startswith(p)
+            if v.get("near_boundary"):
+                assert "RULE:NEAR-BOUNDARY" in out["citations"]
+        fz = out["result"]["flood_zone"]         # flood: the zone is never replaced by the near-edge note
+        assert fz["status"] in ("applies", "none_found") and fz["summary"].startswith("Flood Zone ")
+        assert bool(fz.get("near_boundary")) == bool(fz.get("edges")) == ("- check)" in fz["summary"])
 
 
 def test_known_constraints():
@@ -96,28 +101,62 @@ def test_hmo_article4_in_lookup_but_not_in_verdicts():
 
 # --------------------------------------------------------------------------- near-boundary rule
 # UPRNs from make boundary-report (NEAR_BOUNDARY_M = 5 m, OSTN15 load). Open data only.
-FZ2_EDGE_OUTSIDE = 10012798000    # 1.0 m outside the Flood Zone 2 extent: was none_found
-FZ2_EDGE_INSIDE = 10012798001     # 1.0 m inside: was applies FZ2
-FZ3_EDGE_OUTSIDE = 200002470930   # in Zone 2, 2.0 m outside Zone 3
+FZ2_EDGE_OUTSIDE = 10012798000    # Flood Zone 1, 1.0 m outside the Zone 2 edge
+FZ2_EDGE_INSIDE = 10012798001     # Flood Zone 2, 1.0 m inside the Zone 2 edge
+FZ3_NEAR_FZ2_EDGE = 200002470928  # Flood Zone 3, 4.0 m inside the Zone 2 edge (2.0 m inside the Zone 3 edge)
+FZ2_NEAR_FZ3_EDGE = 200002470930  # Flood Zone 2, 2.0 m outside the Zone 3 edge
 CA_EDGE = 100120849505            # 2.9 m inside CA:44015792's edge; 2.5 m inside A4:7010009961's edge
 A4_EDGE_OUTSIDE = 100120841643    # 4.4 m outside A4:7010009961 (still in the city-wide HMO direction)
+
+
+def _flood(u):
+    out = tools.get_planning_constraints(u)
+    fz = out["result"]["flood_zone"]
+    fact = next(f for f in out["facts"] if "Flood Zone" in f["claim"])
+    return out, fz, fact
 
 
 def test_near_boundary_is_never_a_clean_in_or_out():
     from retrofit_agent.config import NEAR_BOUNDARY_M
     assert NEAR_BOUNDARY_M == 5
-    for u, side in ((FZ2_EDGE_OUTSIDE, "outside"), (FZ2_EDGE_INSIDE, "inside")):
-        out = tools.get_planning_constraints(u)
-        fz = out["result"]["flood_zone"]
-        assert fz["status"] == "near_boundary" and fz["edge"] == "FZ2" and fz["side"] == side
-        assert fz["distance_m"] == 1.0 and fz["zone"] == "1 or 2" and fz["near_boundary"]
-        fact = next(f for f in out["facts"] if "Flood Zone" in f["claim"])
-        assert "On the boundary" in fact["claim"] and "- check" in fact["claim"] and "1.0 m" in fact["claim"]
+    for u, side, status, zone in ((FZ2_EDGE_OUTSIDE, "outside", "none_found", "1"),
+                                  (FZ2_EDGE_INSIDE, "inside", "applies", "2")):
+        out, fz, fact = _flood(u)
+        assert fz["status"] == status and fz["edges"] == [{"edge": "FZ2", "distance_m": 1.0, "side": side}]
+        assert fz["near_boundary"] and fz["summary"] == f"Flood Zone {zone} (1.0 m {side} the Zone 2 edge - check)"
+        assert f"Flood Zone {zone}" in fact["claim"] and "on the boundary - check" in fact["claim"]
+        assert f"1.0 m {side} the Zone 2 edge" in fact["claim"]
         assert "RULE:NEAR-BOUNDARY" in fact["cite"] and any(c.startswith("FZ:") for c in fact["cite"])
         assert not any(f["claim"].startswith(("In Environment Agency Flood Zone 2 (", "Not in Environment"))
-                       for f in out["facts"])
-    fz = tools.get_planning_constraints(FZ3_EDGE_OUTSIDE)["result"]["flood_zone"]
-    assert (fz["status"], fz["edge"], fz["side"], fz["zone"]) == ("near_boundary", "FZ3", "outside", "2 or 3")
+                       and "boundary" not in f["claim"] for f in out["facts"])
+
+
+def test_flood_zone_3_near_the_zone_2_edge_keeps_zone_3():
+    """Near-boundary ADDS to the zone: a Zone 3 home near the Zone 2 edge is still Flood Zone 3."""
+    out, fz, fact = _flood(FZ3_NEAR_FZ2_EDGE)
+    assert fz["status"] == "applies" and fz["zone"] == "FZ3"
+    assert fz["records"][0]["zone"] == "FZ3"
+    assert fz["edges"] == [{"edge": "FZ2", "distance_m": 4.0, "side": "inside"},
+                           {"edge": "FZ3", "distance_m": 2.0, "side": "inside"}]
+    assert fz["summary"] == "Flood Zone 3 (4.0 m inside the Zone 2 edge; 2.0 m inside the Zone 3 edge - check)"
+    assert fact["claim"].startswith("In Environment Agency Flood Zone 3 (")
+    assert "on the boundary - check: 4.0 m inside the Zone 2 edge" in fact["claim"]
+    assert {r["id"] for r in fz["records"] if r["zone"] == "FZ3"} <= set(fact["cite"])
+    assert "RULE:NEAR-BOUNDARY" in fact["cite"]
+
+
+def test_flood_zone_2_near_the_zone_3_edge_keeps_zone_2():
+    out, fz, fact = _flood(FZ2_NEAR_FZ3_EDGE)
+    assert fz["status"] == "applies" and fz["zone"] == "FZ2"
+    assert fz["edges"] == [{"edge": "FZ3", "distance_m": 2.0, "side": "outside"}]
+    assert fz["summary"] == "Flood Zone 2 (2.0 m outside the Zone 3 edge - check)"
+    assert all(r["zone"] == "FZ3" for r in fz["near_boundary"])        # the records forming the Zone 3 edge
+    assert fact["claim"].startswith("In Environment Agency Flood Zone 2 (")
+    assert "on the boundary - check: 2.0 m outside the Zone 3 edge" in fact["claim"]
+    # every flood id (zone at the point and the near edge) now needs "boundary" in an AI claim
+    from retrofit_agent import grounding
+    near = grounding.near_boundary_ids([out])
+    assert {r["id"] for r in fz["records"] + fz["near_boundary"]} <= near
 
 
 def test_near_boundary_conservation_area_and_article_4():
@@ -144,9 +183,12 @@ def test_assessments_assume_a_boundary_designation_may_apply():
             assert r["suitability"] == "needs_planning_permission"
             f = next(f for f in out["facts"] if f["claim"].startswith("On the boundary - check: an Article 4"))
             assert {"A4:7010009961", "RULE:NEAR-BOUNDARY", "RULE:ART4"} <= set(f["cite"])
-    hp = tools.assess_heat_pump(FZ2_EDGE_OUTSIDE)
-    assert hp["result"]["boundary_check"] == ["flood_zone"]
-    assert any(f["claim"].startswith("On the boundary - check: a flood zone") for f in hp["facts"])
+    for u in (FZ2_EDGE_OUTSIDE, FZ3_NEAR_FZ2_EDGE, FZ2_NEAR_FZ3_EDGE):
+        hp = tools.assess_heat_pump(u)
+        assert_well_cited(hp)
+        assert hp["result"]["boundary_check"] == ["flood_zone"]
+        assert any(f["claim"].startswith("On the boundary - check: a flood zone") for f in hp["facts"])
+        assert not any(f["claim"].startswith("Flood zone:") for f in hp["facts"])
     assert tools.assess_heat_pump(JERICHO)["result"]["boundary_check"] == []
 
 

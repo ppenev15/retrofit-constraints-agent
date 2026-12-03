@@ -67,7 +67,9 @@ def near_boundary_ids(tool_outputs: list[dict]) -> set[str]:
         res = o.get("result")
         if isinstance(res, dict):
             for v in res.values():
-                if isinstance(v, dict):   # near entries exist with status near_boundary or applies
-                    ids.update(r["id"] for r in v.get("near_boundary", []) if "distance_m" in r
-                               or v.get("status") == "near_boundary")
+                if isinstance(v, dict) and v.get("near_boundary"):   # beside any status
+                    ids.update(r["id"] for r in v["near_boundary"])
+                    if "edges" in v:   # flood: the zone ids at the point too, so no flood claim is a clean in/out
+                        ids.update(r["id"] for r in v.get("records", []))
+                        ids.update([v["checked"]] if v.get("checked") else [])
     return ids

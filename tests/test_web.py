@@ -385,7 +385,8 @@ def test_verdicts_flag_homes_on_a_boundary(client):
 def test_panel_shows_boundary_check(client):
     h = client.get(f"/api/home/{FZ2_EDGE_OUTSIDE}").json()
     fz = h["constraints"]["result"]["flood_zone"]
-    assert fz["status"] == "near_boundary" and fz["side"] == "outside" and fz["distance_m"] == 1.0
+    assert fz["status"] == "none_found" and fz["edges"] == [{"edge": "FZ2", "distance_m": 1.0, "side": "outside"}]
+    assert fz["summary"] == "Flood Zone 1 (1.0 m outside the Zone 2 edge - check)"
     assert "RULE:NEAR-BOUNDARY" in h["citations"]
     assert all(a["result"]["boundary_check"] == ["flood_zone"] for a in h["assessments"].values())
 
@@ -477,7 +478,7 @@ def test_ask_sends_boundary_facts_and_drops_clean_claims(make_client, fake_llm, 
     assert r.status_code == 200, r.text
     a = r.json()
     sent = json.dumps(p.requests)
-    assert "On the boundary of Environment Agency Flood Zone 2 - check" in sent and "RULE:NEAR-BOUNDARY" in sent
+    assert "on the boundary - check: 1.0 m outside the Zone 2 edge" in sent and "RULE:NEAR-BOUNDARY" in sent
     assert [c_["text"][:30] for c_ in a["claims"]] == ["The home is on the boundary of"]
     assert a["unsupported"][0]["text"] == "The home is not in a flood zone." and "NEAR-BOUNDARY" in a["unsupported"][0]["reason"]
     assert client_fz is None

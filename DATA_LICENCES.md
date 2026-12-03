@@ -93,8 +93,8 @@ requires keeping the notice if the image or the file is redistributed.
     90×24 px, fixed size, bottom-left inside the map with an 8 px clear zone, and shown while an OS
     basemap is on. Checked inert: only `svg`/`g`/`path` elements, no script, no links;
   - the statement, followed by "OS terms" and "Report an error" links, in the in-map attribution.
-- **Link targets to confirm**: OS's branding page and repo name the two links but give no URLs; the
-  example images show only the logo and statement. The map uses OS's own pages that fit:
+- **Link targets** (confirmed by the owner 2026-12-03): OS's branding page and repo name the two links
+  but give no URLs; the example images show only the logo and statement. The map uses OS's own pages:
   - *OS terms* → https://osdatahub.os.uk/support/legal/api-terms ("OS API Service Terms", linked from
     https://docs.os.uk/os-apis/core-concepts/authentication);
   - *Report an error* → https://www.ordnancesurvey.co.uk/contact-us (the support contact linked from
