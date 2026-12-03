@@ -3,9 +3,12 @@
 No LLM calls here except test_live_ask, which runs only with RETROFIT_WEB_LIVE=1 (budget $0.10).
 Real addresses are read from the local DB at run time and never written into this file.
 """
+import datetime
 import json
+import logging
 import os
 
+import httpx
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
@@ -421,35 +424,108 @@ def test_ask_validates_input(make_client, fake_llm):
 # --------------------------------------------------------------------------- OS basemap proxy, static, binding
 
 class FakeHTTP:
-    def __init__(self, status=200):
-        self.status, self.calls = status, []
+    """Stands in for OS: records (url, params, headers)."""
+    def __init__(self, status=200, exc=None):
+        self.status, self.exc, self.calls = status, exc, []
 
-    def get(self, url, params=None):
-        self.calls.append((url, params))
+    def get(self, url, params=None, headers=None):
+        self.calls.append((url, params, headers))
+        if self.exc:
+            raise self.exc
         return type("R", (), {"status_code": self.status, "content": b"\x89PNG fake",
                               "headers": {"content-type": "image/png"}})()
 
 
+OS_KEY = "test-os-key-9f3c1a"   # fake key for the offline tests
+OX16 = "16/32536/21719"         # zoom-16 tile over Jericho
+
+
 def test_os_tiles_off_without_key(client):
-    assert client.get("/tiles/os/15/16300/10870.png").status_code == 404
-    assert client.get("/api/config").json()["basemaps"] == ["osm"]
+    assert client.get(f"/tiles/os/light/{OX16}.png").status_code == 404
+    cfg = client.get("/api/config").json()
+    assert cfg["basemaps"] == ["osm"] and cfg["os"] is None
 
 
-def test_os_tiles_proxied_key_stays_server_side(make_client):
-    key = "test-os-key-123"
-    c = make_client(os_api_key=key)
+def test_os_light_default_road_offered_osm_fallback(make_client):
+    cfg = make_client(os_api_key=OS_KEY).get("/api/config").json()
+    assert cfg["basemaps"] == ["os-light", "os-road", "osm"]          # first = default
+    assert (cfg["os"]["min_zoom"], cfg["os"]["max_zoom"]) == (7, 16)
+    assert cfg["os"]["statement"] == f"Contains OS data © Crown copyright and database rights {datetime.date.today().year}"
+
+
+@pytest.mark.parametrize("style,layer", [("light", "Light_3857"), ("road", "Road_3857")])
+def test_os_tiles_proxied_with_key_in_header(make_client, style, layer):
+    c = make_client(os_api_key=OS_KEY)
     c.app.state.http = fake = FakeHTTP()
-    r = c.get("/tiles/os/15/16300/10870.png")
+    r = c.get(f"/tiles/os/{style}/{OX16}.png")
     assert r.status_code == 200 and r.content == b"\x89PNG fake"
-    assert fake.calls[0][1] == {"key": key} and "/15/16300/10870.png" in fake.calls[0][0]
-    for body in (r.text, c.get("/api/config").text, c.get("/").text, c.get("/static/app.js").text,
-                 json.dumps(dict(r.headers))):
-        assert key not in body
-    assert c.get("/api/config").json()["basemaps"] == ["osm", "os"]
-    assert c.get("/tiles/os/18/1/1.png").status_code == 404          # outside the OpenData zoom range
-    c.app.state.http = FakeHTTP(status=401)
-    r = c.get("/tiles/os/15/16300/10870.png")
-    assert r.status_code == 502 and key not in r.text
+    url, params, headers = fake.calls[0]
+    assert url == f"https://api.os.uk/maps/raster/v1/zxy/{layer}/{OX16}.png"
+    assert headers == {"key": OS_KEY} and not params and OS_KEY not in url
+
+
+@pytest.mark.parametrize("path", ["light/17/65072/43438", "road/20/520580/347510", "light/6/31/21",
+                                  "leisure/12/2033/1357", "light/16/70000/1"])
+def test_os_premium_or_bad_tiles_never_reach_os(make_client, path):
+    c = make_client(os_api_key=OS_KEY)
+    c.app.state.http = fake = FakeHTTP()
+    assert c.get(f"/tiles/os/{path}.png").status_code == 404
+    assert fake.calls == []
+
+
+def test_os_upstream_errors_hide_the_key(make_client):
+    c = make_client(os_api_key=OS_KEY)
+    for fake, code in [(FakeHTTP(status=401), 502), (FakeHTTP(status=429), 429),
+                       (FakeHTTP(exc=httpx.ConnectError(f"boom https://x?key={OS_KEY}")), 502)]:
+        c.app.state.http = fake
+        r = c.get(f"/tiles/os/light/{OX16}.png")
+        assert r.status_code == code and OS_KEY not in r.text + json.dumps(dict(r.headers))
+
+
+def test_os_key_never_reaches_the_browser_or_logs(make_client, caplog):
+    """Every browser-facing GET (page, static, API, tiles incl. errors): no body or header holds the key,
+    and nothing logged while serving them does either."""
+    caplog.set_level(logging.DEBUG)
+    c = make_client(os_api_key=OS_KEY)
+    c.app.state.http = FakeHTTP()
+    paths = ["/", "/static/app.js", "/static/app.css", "/static/index.html", "/api/config", "/api/sources",
+             "/api/verdicts", f"/api/home/{JERICHO}", f"/api/cite/UPRN:{JERICHO}", "/tiles/os/light/17/1/1.png",
+             f"/tiles/os/light/{OX16}.png", f"/tiles/os/road/{OX16}.png", "/tiles/os/nope/1/1/1.png"]
+    paths += [f"/api/layers/{n}" for n in web.LAYERS]
+    for path in paths:
+        r = c.get(path)
+        assert OS_KEY not in r.text and OS_KEY not in json.dumps(dict(r.headers)), path
+    c.app.state.http = FakeHTTP(status=403)
+    r = c.get(f"/tiles/os/light/{OX16}.png")
+    assert OS_KEY not in r.text
+    assert OS_KEY not in caplog.text
+
+
+@pytest.mark.skipif(os.environ.get("RETROFIT_OS_LIVE") != "1" or not os.environ.get("OS_API_KEY"),
+                    reason="live OS test: set RETROFIT_OS_LIVE=1 (needs OS_API_KEY; fetches 4 tiles)")
+def test_live_os_tiles(caplog):
+    """The real OS Maps API, 4 OpenData tiles only (zooms 7, 12, 16), through the proxy. A premium zoom
+    is refused without calling OS. Responses and logs never contain the key."""
+    caplog.set_level(logging.DEBUG)
+    key = os.environ["OS_API_KEY"]
+    c = TestClient(web.create_app(web.Settings(precompute_verdicts=False, llm_enabled=False)), base_url=BASE)
+    real, upstream = c.app.state.http, []
+
+    class Counting:
+        def get(self, url, **kw):
+            upstream.append(url)
+            return real.get(url, **kw)
+    c.app.state.http = Counting()
+    for path in ["light/7/63/42", "light/12/2033/1357", f"light/{OX16}", f"road/{OX16}"]:
+        r = c.get(f"/tiles/os/{path}.png")
+        assert r.status_code == 200, (path, r.status_code, r.text[:200])
+        assert r.content[:8] == b"\x89PNG\r\n\x1a\n" and r.headers["content-type"].startswith("image/png")
+        assert key not in r.text and key not in json.dumps(dict(r.headers))
+    assert c.get("/tiles/os/light/17/65072/43438.png").status_code == 404   # premium: never requested
+    assert len(upstream) == 4 and not any(key in u for u in upstream)
+    for path in ["/api/config", "/api/sources", "/", "/static/app.js"]:
+        assert key not in c.get(path).text
+    assert key not in caplog.text
 
 
 def test_index_and_static(client):

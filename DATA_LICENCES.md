@@ -19,7 +19,7 @@ fetch. Confirm those by hand before publishing.
 | Environment Agency Flood Map for Planning (Rivers and Sea), Flood Zones 2 and 3 | flood zone | Free reuse per WFS access constraints; dataset licence page not readable | **Not verified** (expected OGL v3.0) |
 | PVGIS v5.3 PVcalc (EU JRC), called at runtime | PV yield estimates | Commission reuse policy | **Not verified** |
 | OpenStreetMap raster tiles (web map basemap, loaded by the browser) | basemap | ODbL; tile usage policy applies | Not verified in this build |
-| OS Maps API Light_3857 (web map, optional, needs OS_API_KEY) | basemap | OS OpenData zooms 7–16 | Not verified (no key yet) |
+| OS Maps API ZXY, Light_3857 (default) and Road_3857 (web map, needs OS_API_KEY; OS Data Hub OpenData plan) | basemap | OS OpenData, zooms 7–16 only (premium 17–20 never requested) | Zoom split verified (OS docs, see below). Plan, caching and proxy terms **not verified** (OS Data Hub pages did not render for automated fetch) |
 | PROJ grid `uk_os_OSTN15_NTv2_OSGBtoETRS.tif` (PROJ-data `uk_os`, converted from OS OSTN15 NTv2), built into the `retrofit-db` image | EPSG:27700 → 4326 for the web map (OSTN15) | BSD-2-Clause | Verified (PROJ-data `uk_os/uk_os_README.txt` and the file's TIFF copyright tag) |
 | MHCLG EPC register API (domestic) | home energy facts | OGL v3.0 **except address fields** | Verified (licensing-restrictions page) |
 
@@ -62,6 +62,32 @@ TIFF copyright tag says:
 PROJ-data's `uk_os/uk_os_README.txt` lists the same licence for "United Kingdom: OSGB36 -> ETRS89"
 (source: Ordnance Survey, "GeoTIFF converted from NTv2"). The grid is not committed here. BSD-2-Clause
 requires keeping the notice if the image or the file is redistributed.
+
+**OS Maps API basemap** (read 2026-12-03):
+- Zoom limit: https://docs.os.uk/os-apis/accessing-os-apis/os-maps-api/layers-and-styles. For EPSG:3857
+  (Road, Outdoor, Light) zooms 7–16 are "Open data" (Open Zoomstack) and 17–20 are "Premium data" (OS
+  MasterMap Topography). "Open layers are available to all users of the API regardless of which Data
+  Hub plan is used, at no cost." There is no Leisure style in 3857.
+- What the map does: the browser source has `maxzoom` 16, so MapLibre enlarges the zoom-16 tiles closer
+  in. The proxy refuses any zoom outside 7–16 without calling OS, so no premium tile is ever requested.
+- Key handling: https://docs.os.uk/os-apis/core-concepts/authentication says "Public interactive web
+  map | Use a backend proxy service. Do not embed OS credentials in client-side JavaScript." It also
+  documents a `key` HTTP header, which the proxy uses so the key never appears in a URL. The proxy
+  serves only the two fixed styles at 7–16 on 127.0.0.1, so it is not an open proxy.
+- Rate limit: https://docs.os.uk/os-apis/core-concepts/rate-limiting-policy gives 600 transactions per
+  minute for live-mode projects and 50 for development mode. OS answers 429 above the limit, and the
+  proxy passes the 429 on.
+- Attribution: the copyright statement from OS's branding repo
+  (https://github.com/OrdnanceSurvey/os-api-branding, `os-api-branding.js`) is shown in the map's
+  attribution with the current year:
+  > Contains OS data © Crown copyright and database rights YYYY
+
+  docs.os.uk "OS API branding" also asks for the OS logo and links to OS terms and error reporting
+  inside the map. These are **not added yet**.
+- **Not verified**: the OS Data Hub plans page and the OS API Service Terms
+  (https://osdatahub.os.uk/support/legal/api-terms) did not render for automated fetch. Check how the
+  OpenData plan handles premium requests and any caching terms by hand. Tiles are only cached by the
+  browser (`Cache-Control: private, max-age=86400`); the server keeps no tile store.
 
 **PVGIS**: results are cited per request (`PVGIS:<hash>` holds the full request URL). Reuse and citation
 terms were *not verified* (the JRC pages did not render for automated fetch). Check

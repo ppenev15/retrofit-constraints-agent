@@ -85,7 +85,10 @@ eval labels.
   - Panel median 744 → 44 ms.
   - Styling: dissolved and clipped flood zones, study-area outline, listed buildings as black diamonds
     within 100 m, opens on the study streets.
-  OS_API_KEY is not set yet, so the OS basemap is untested live.
+  OS basemap (key in .env): OS Light is the default, with OS Road as an option. OpenData zooms 7–16
+  only, above that zoom-16 tiles are enlarged. The key goes in a header through the proxy. Live test:
+  `RETROFIT_OS_LIVE=1` (4 tiles). The OS logo and terms link are not shown yet, and the OS Data Hub
+  plan and API terms are not verified by hand.
 - Reloading with OSTN15 moved 3 homes at flood-zone edges (2 now outside FZ2, 1 has a different FZ3
   record id). None is in the eval.
 - Eval: 32 questions, all `unchecked`. `data/eval/labelling.csv` has been exported for the owner.

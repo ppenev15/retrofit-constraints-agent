@@ -11,7 +11,9 @@ Served on 127.0.0.1 only (see `serve`). Endpoints:
                                    out of the access log)
   GET  /api/cite/{id}              geometry + metadata of a cited record (for highlighting)
   POST /api/ask                    runs the agent for one UPRN (rate-limited, budgeted)
-  GET  /tiles/os/{z}/{x}/{y}.png   OS Maps API proxy (only when OS_API_KEY is set; key stays server-side)
+  GET  /tiles/os/{style}/{z}/{x}/{y}.png
+                                   OS Maps API ZXY proxy, style light|road (only with OS_API_KEY; the key
+                                   stays server-side and is sent to OS as a header, never in a URL)
 
 Coordinate transform: geometries are stored in EPSG:27700 and sent as EPSG:4326 through
 src.to_wgs84 (sql/schema.sql): an explicit PROJ pipeline with the OSTN15 grid, which the retrofit-db
@@ -32,6 +34,7 @@ Privacy:
 from __future__ import annotations
 
 import copy
+import datetime
 import json
 import os
 import re
@@ -118,7 +121,14 @@ LAYERS: dict[str, str] = {
 BOUNDS_SQL = """SELECT ST_XMin(b) AS w, ST_YMin(b) AS s, ST_XMax(b) AS e, ST_YMax(b) AS n
                 FROM (SELECT ST_Extent(src.to_wgs84(ST_Buffer(geom, 40)))::box2d AS b FROM src.study_area) x"""
 
-OS_TILE_URL = "https://api.os.uk/maps/raster/v1/zxy/Light_3857/{z}/{x}/{y}.png"
+# OS Maps API, ZXY, EPSG:3857. Zooms 7-16 are OS OpenData (Open Zoomstack) at no cost on every plan;
+# 17-20 are Premium (OS MasterMap Topography). Source: docs.os.uk OS Maps API "Layers and styles"
+# (read 2026-12-03). No premium tile is ever requested: above zoom 16 the browser overzooms the zoom-16
+# tiles (source maxzoom) and this proxy refuses anything outside 7-16 without calling OS.
+OS_TILE_URL = "https://api.os.uk/maps/raster/v1/zxy/{layer}/{z}/{x}/{y}.png"
+OS_STYLES = {"light": "Light_3857", "road": "Road_3857"}   # both OpenData at 7-16 (no Leisure in 3857)
+OS_MIN_ZOOM, OS_MAX_FREE_ZOOM = 7, 16
+OS_STATEMENT = "Contains OS data © Crown copyright and database rights {year}"  # OS os-api-branding
 
 
 @dataclass
@@ -303,7 +313,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/config")
     def config():
-        return {"basemaps": ["osm"] + (["os"] if os_key else []),
+        return {"basemaps": ([f"os-{k}" for k in OS_STYLES] if os_key else []) + ["osm"],   # first = default
+                "os": {"min_zoom": OS_MIN_ZOOM, "max_zoom": OS_MAX_FREE_ZOOM,
+                       "statement": OS_STATEMENT.format(year=datetime.date.today().year)} if os_key else None,
                 "show_addresses": s.show_addresses,
                 "llm": {"enabled": llm_enabled, "budget_usd": s.budget_usd,
                         "spent_usd": round(llm._budget["spent"], 6), "models": llm.MODELS,
@@ -326,9 +338,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         out = [{"name": "OpenStreetMap (basemap tiles)", "licence": "ODbL; © OpenStreetMap contributors",
                 "url": "https://www.openstreetmap.org/copyright"}]
         if os_key:
-            out.append({"name": "OS Maps API, Light_3857 (basemap tiles, proxied)",
-                        "licence": "Contains OS data © Crown copyright and database rights 2026",
-                        "url": "https://osdatahub.os.uk/"})
+            out.append({"name": "OS Maps API ZXY, Light_3857 and Road_3857 (basemap tiles, proxied)",
+                        "licence": OS_STATEMENT.format(year=datetime.date.today().year) + " (OS OpenData)",
+                        "url": "https://docs.os.uk/os-apis/accessing-os-apis/os-maps-api/layers-and-styles",
+                        "note": f"OpenData zooms {OS_MIN_ZOOM}-{OS_MAX_FREE_ZOOM} only; above {OS_MAX_FREE_ZOOM} "
+                                "the zoom-16 tiles are enlarged, premium zooms 17-20 are never requested"})
         for d in ds:
             note = ""
             if d["dataset"] == "flood-zone":
@@ -555,16 +569,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.state.http = httpx.Client(timeout=20)   # replaced by a fake in tests
 
-    @app.get("/tiles/os/{z}/{x}/{y}.png")
-    def os_tile(z: int, x: int, y: int):
+    @app.get("/tiles/os/{style}/{z}/{x}/{y}.png")
+    def os_tile(style: str, z: int, x: int, y: int):
         if not os_key:
             raise HTTPException(404, "OS basemap not configured (OS_API_KEY not in .env)")
-        if not (7 <= z <= 16 and 0 <= x < 2 ** z and 0 <= y < 2 ** z):  # OS OpenData zoom range
-            raise HTTPException(404, "tile out of range")
+        if style not in OS_STYLES:
+            raise HTTPException(404, "unknown OS style")
+        # OpenData zooms only: a premium zoom is refused here and never reaches OS.
+        if not (OS_MIN_ZOOM <= z <= OS_MAX_FREE_ZOOM and 0 <= x < 2 ** z and 0 <= y < 2 ** z):
+            raise HTTPException(404, "tile outside the OS OpenData zoom range 7-16")
         try:
-            r = app.state.http.get(OS_TILE_URL.format(z=z, x=x, y=y), params={"key": os_key})
+            # Key in the documented `key` header, not the query string, so no URL (httpx log line,
+            # exception text) ever contains it.
+            r = app.state.http.get(OS_TILE_URL.format(layer=OS_STYLES[style], z=z, x=x, y=y),
+                                   headers={"key": os_key})
         except httpx.HTTPError:
-            raise HTTPException(502, "OS tile request failed") from None  # no URL: it holds the key
+            raise HTTPException(502, "OS tile request failed") from None   # no upstream detail
+        if r.status_code == 429:
+            raise HTTPException(429, "OS rate limit reached", headers={"Retry-After": "10"})
         if r.status_code != 200:
             raise HTTPException(502, f"OS tile request failed ({r.status_code})")
         return Response(r.content, media_type=r.headers.get("content-type", "image/png"),

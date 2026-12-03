@@ -66,11 +66,17 @@ function baseStyle(cfg) {
     osm: { type: "raster", tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"], tileSize: 256, maxzoom: 19,
            attribution: "© <a href=\"https://www.openstreetmap.org/copyright\">OpenStreetMap</a> contributors" },
   };
-  const layers = [{ id: "base-osm", type: "raster", source: "osm" }];
-  if (cfg.basemaps.includes("os")) {
-    sources.os = { type: "raster", tiles: [location.origin + "/tiles/os/{z}/{x}/{y}.png"], tileSize: 256,
-                   minzoom: 7, maxzoom: 16, attribution: "Contains OS data © Crown copyright and database rights 2026" };
-    layers.push({ id: "base-os", type: "raster", source: "os", layout: { visibility: "none" } });
+  // basemaps[0] is the default (OS Light when OS_API_KEY is set, else OpenStreetMap).
+  const layers = [];
+  for (const b of cfg.basemaps) {
+    if (b.startsWith("os-")) {
+      // OS OpenData zooms only (7-16). maxzoom 16: above it MapLibre enlarges the zoom-16 tiles
+      // (overzoom) and never asks for a premium zoom 17-20 tile. Tiles come through our proxy (no key here).
+      sources[b] = { type: "raster", tiles: [`${location.origin}/tiles/os/${b.slice(3)}/{z}/{x}/{y}.png`],
+                     tileSize: 256, minzoom: cfg.os.min_zoom, maxzoom: cfg.os.max_zoom, attribution: cfg.os.statement };
+    }
+    layers.push({ id: `base-${b}`, type: "raster", source: b,
+                  layout: { visibility: b === cfg.basemaps[0] ? "visible" : "none" } });
   }
   return { version: 8, sources, layers };
 }
@@ -403,16 +409,18 @@ function buildControls() {
     state.measure = e.target.value; applyVerdicts();
   }));
   const bm = $("#basemap");
-  const names = { osm: "OpenStreetMap", os: "OS Maps" };
+  const names = { osm: "OpenStreetMap", "os-light": "OS Light", "os-road": "OS Road" };
   for (const b of state.cfg.basemaps) {
-    bm.append(el("label", {}, el("input", { type: "radio", name: "basemap", value: b, checked: b === "osm",
+    bm.append(el("label", {}, el("input", { type: "radio", name: "basemap", value: b, checked: b === state.cfg.basemaps[0],
       onchange: () => { for (const x of state.cfg.basemaps) map.setLayoutProperty(`base-${x}`, "visibility", x === b ? "visible" : "none"); } }), names[b]));
   }
   if (state.cfg.synthetic_epc) {
     $("#q").placeholder = "UPRN (address search off in demo mode)";
     $(".sub").after(el("p", { class: "synth-note" }, state.cfg.synthetic_notice));
   }
-  if (!state.cfg.basemaps.includes("os")) bm.after(el("p", { class: "note" }, "Add OS_API_KEY to .env for the OS Maps basemap."));
+  if (state.cfg.os) bm.after(el("p", { class: "note" }, `OS Maps: OpenData zooms ${state.cfg.os.min_zoom}–${state.cfg.os.max_zoom}; ` +
+    `closer in, the zoom-${state.cfg.os.max_zoom} tiles are enlarged (no premium tiles).`));
+  else bm.after(el("p", { class: "note" }, "Add OS_API_KEY to .env for the OS Maps basemap."));
 
   $("#panel-close").addEventListener("click", () => { $("#panel").hidden = true; highlight(null); map.resize(); });
   $("#sources-btn").addEventListener("click", openSources);

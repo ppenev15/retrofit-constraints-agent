@@ -72,9 +72,14 @@ step). It serves on 127.0.0.1 only, and there is no host option.
 
 - **Layers** (GeoJSON from PostGIS): OS buildings, conservation areas, Article 4 areas, listed buildings,
   flood zones 2/3, UPRN points and the study-area outline, with toggles and a legend. The map opens fitted
-  to the study streets. The basemap is OpenStreetMap raster tiles.
-  With `OS_API_KEY` in `.env`, an OS Maps API basemap (Light_3857, zoom 7–16) is also available. Its
-  tiles go through the backend, so the key never reaches the browser.
+  to the study streets. Without an OS key the basemap is OpenStreetMap raster tiles.
+  With `OS_API_KEY` in `.env`, the default basemap is **OS Light** (OS Maps API ZXY, `Light_3857`), with OS
+  Road as a second choice and OpenStreetMap as the fallback. Only OpenData zooms 7–16 are used. Closer
+  in, the zoom-16 tiles are enlarged, and the proxy refuses premium zooms 17–20 without calling OS.
+  Tiles go through the backend (`/tiles/os/{light|road}/z/x/y.png`), which sends the key to OS in a
+  `key` header. The key never reaches the browser, a URL or a log; a test checks every browser-facing
+  response and the captured logs. The live test, `RETROFIT_OS_LIVE=1 pytest tests/test_web.py -k
+  live_os`, fetches 4 tiles. Terms and attribution are in DATA_LICENCES.md.
 - **Map styling** (display only; the tools still read the full records):
   - *Study area*: one dashed outline per neighbourhood (Jericho, Osney Town), the convex hull of the
     homes' footprints + 20 m (`src.study_area`).
