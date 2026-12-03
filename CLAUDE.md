@@ -92,8 +92,9 @@ eval labels.
 - Near-boundary rule (owner decisions, 2026-12-03): `NEAR_BOUNDARY_M` = 5 m (confirmed). Distances
   are measured from the UPRN point (owner: keep this method). A near edge **adds** a check note
   to the result and never replaces it. Flood always keeps the zone at the point plus `edges`/`summary`,
-  e.g. "Flood Zone 3 (4.0 m inside the Zone 2 edge - check)". CA/A4 get `near_boundary` entries, and
-  status `near_boundary` only when every hit of that kind is near its edge. Near-but-outside counts as
+  e.g. "Flood Zone 3 (4.0 m inside the Zone 2 edge - check)". CA/A4 follow the same pattern: status
+  applies/none_found from the point plus `near_boundary` entries (id, distance, side); there is never
+  a bare near_boundary status, and labels have no such status. Near-but-outside counts as
   possibly applying in verdicts (confirmed). Code drops a claim that states a near-boundary record
   as a clean in/out (for flood, any flood id once an edge is near). `make boundary-report` (34 homes
   at 5 m). Eval q028's drafted FZ3 homes stay FZ3. The owner's labelling CSV was not changed.

@@ -156,9 +156,12 @@ each carry metre-level error: switching to OSTN15 alone moved 2 homes 1.0 m out 
     "Flood Zone 3 (4.0 m inside the Zone 2 edge; 2.0 m inside the Zone 3 edge - check)". Edges are
     measured on the dissolved zone extents (`src.flood_extent`), because EA records are tiles whose
     edges can be internal seams.
-  - Conservation area / Article 4: a `near_boundary` list (id, distance, side) beside any clear hits;
-    status `near_boundary` when every hit of that kind is near its edge. The fact reads "On the
-    boundary of … – check: 2.9 m from its edge (inside it in the data)".
+  - Conservation area / Article 4: the same pattern. Status is `applies` / `none_found` from the UPRN
+    point (`records` = every designation containing it), and each designation whose edge is near, on
+    either side, is added to a `near_boundary` list (id, distance, side). The fact reads "In the …
+    Conservation Area in the data, on the boundary - check: 2.9 m inside its edge" or "Not covered by
+    … in the data, on the boundary - check: 4.4 m outside its edge". There is no bare
+    `near_boundary` status.
   - Facts cite the records and `RULE:NEAR-BOUNDARY`.
 - **Assessments** assume a boundary designation *may* apply (confirmed by the owner, including homes
   just outside it), so verdicts stay cautious. For example, a
@@ -168,8 +171,8 @@ each carry metre-level error: switching to OSTN15 alone moved 2 homes 1.0 m out 
   card. **Map**: dashed outline (see Map styling).
 - **AI answers**: the facts reach the model with their ids, and the answer prompt says to state them as
   "on the boundary – check". Code drops any claim that cites a near-boundary record without saying
-  "boundary", so the answer can't state a clean in/out. For flood, once a zone edge is near, that
-  covers every flood id of the home (the zone at the point too).
+  "boundary", so the answer can't state a clean in/out. That covers the dataset id of a "none found"
+  beside a near edge, and for flood every flood id of the home (the zone at the point too).
 - `make boundary-report` lists the affected homes before and after, by UPRN only, in
   `data/reports/near_boundary.csv`. At 5 m that is 34 homes (36 rows): 30 at flood-zone edges, 2 at a
   conservation-area edge and 3 at the Jericho Article 4 edge (some homes are near more than one). Each

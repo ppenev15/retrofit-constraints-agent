@@ -335,8 +335,7 @@ async function loadHome(uprn, fly = false) {
     const ids = c.records ? c.records.map((r) => r.id) : (c.checked ? [c.checked] : []);
     // flood: always the zone the data puts the home in; a near edge is added beside it
     const txt = key === "flood_zone" ? `Zone ${c.status === "applies" ? String(c.zone).replace("FZ", "") : "1 (none found)"}`
-      : c.status === "applies" ? c.records.map((r) => r.name).join("; ")
-      : c.status === "near_boundary" ? null : "none found";
+      : c.status === "applies" ? c.records.map((r) => r.name).join("; ") : "none found";
     // RULE:NEAR-BOUNDARY: never a clean in/out within NEAR_BOUNDARY_M of an edge
     const near = !c.near_boundary || !c.near_boundary.length ? null
       : key === "flood_zone"
@@ -344,7 +343,7 @@ async function loadHome(uprn, fly = false) {
            ` ${c.edges.map((e) => `${e.distance_m} m ${e.side} the Zone ${e.edge.slice(-1)} edge`).join("; ")} `,
            chips([...c.near_boundary.map((r) => r.id), "RULE:NEAR-BOUNDARY"])]
         : c.near_boundary.map((r) => [el("span", { class: "bnd-tag" }, "on the boundary – check"),
-           ` ${r.name}: edge ${r.distance_m} m away (${r.side} it in the data) `, chips([r.id, "RULE:NEAR-BOUNDARY"]), " "]);
+           ` ${r.name}: ${r.distance_m} m ${r.side} its edge `, chips([r.id, "RULE:NEAR-BOUNDARY"]), " "]);
     return el("li", {}, el("strong", {}, `${name}: `), txt, txt ? " " : null, chips(ids), near ? [" ", near] : null);
   });
   if (k.listed_buildings_nearby) {

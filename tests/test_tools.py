@@ -33,14 +33,12 @@ def test_every_home_constraints_are_cited():
             v = out["result"][k]
             if v["status"] == "applies":
                 assert v["records"] and all(r["id"].startswith(p) for r in v["records"])
-            elif v["status"] == "near_boundary":
-                assert k in ("conservation_area", "article_4") and "records" not in v
-                assert v["near_boundary"] and all(r["id"].startswith(p) for r in v["near_boundary"])
-                assert "RULE:NEAR-BOUNDARY" in out["citations"]
-            else:
+            else:   # never a bare near_boundary status: the note sits beside applies / none_found
                 assert v["status"] == "none_found" and v["checked"].startswith("DS:")
             for r in v.get("near_boundary", []):
                 assert r["id"].startswith(p)
+                # CA/A4: inside its edge <=> the designation is among the records at the point
+                assert k == "flood_zone" or (r["side"] == "inside") == (r["id"] in [x["id"] for x in v.get("records", [])])
             if v.get("near_boundary"):
                 assert "RULE:NEAR-BOUNDARY" in out["citations"]
         fz = out["result"]["flood_zone"]         # flood: the zone is never replaced by the near-edge note
@@ -162,13 +160,33 @@ def test_flood_zone_2_near_the_zone_3_edge_keeps_zone_2():
 def test_near_boundary_conservation_area_and_article_4():
     out = tools.get_planning_constraints(CA_EDGE)
     ca, a4 = out["result"]["conservation_area"], out["result"]["article_4"]
-    assert ca["status"] == "near_boundary" and ca["near_boundary"][0]["id"] == "CA:44015792"
-    assert ca["near_boundary"][0]["side"] == "inside" and ca["near_boundary"][0]["distance_m"] == 2.9
-    # still clearly in the city-wide HMO direction, on the edge of the Jericho one
-    assert a4["status"] == "applies" and "A4:7010009961" not in [r["id"] for r in a4["records"]]
-    assert [r["id"] for r in a4["near_boundary"]] == ["A4:7010009961"]
-    a4 = tools.get_planning_constraints(A4_EDGE_OUTSIDE)["result"]["article_4"]
-    assert a4["near_boundary"][0]["side"] == "outside"
+    # status from the UPRN point; the near-edge note is added beside it
+    assert ca["status"] == "applies" and [r["id"] for r in ca["records"]] == ["CA:44015792"]
+    assert ca["near_boundary"] == [{"id": "CA:44015792", "name": ca["records"][0]["name"],
+                                    "distance_m": 2.9, "side": "inside"}]
+    f = next(f for f in out["facts"] if "Conservation Area" in f["claim"])
+    assert f["claim"].endswith("Conservation Area in the data, on the boundary - check: 2.9 m inside its edge")
+    assert {"CA:44015792", "RULE:NEAR-BOUNDARY"} <= set(f["cite"])
+    assert not any(f["claim"].startswith("In the ") and "boundary" not in f["claim"] for f in out["facts"])
+    assert a4["status"] == "applies" and {"A4:7010009961", HMO_A4} <= {r["id"] for r in a4["records"]}
+    assert [(r["id"], r["side"], r["distance_m"]) for r in a4["near_boundary"]] == [("A4:7010009961", "inside", 2.5)]
+
+    out = tools.get_planning_constraints(A4_EDGE_OUTSIDE)
+    a4 = out["result"]["article_4"]
+    assert a4["status"] == "applies" and [r["id"] for r in a4["records"]] == [HMO_A4]   # the HMO direction
+    assert [(r["id"], r["side"], r["distance_m"]) for r in a4["near_boundary"]] == [("A4:7010009961", "outside", 4.4)]
+    f = next(f for f in out["facts"] if "A4:7010009961" in f["cite"] and "RULE:NEAR-BOUNDARY" in f["cite"])
+    assert f["claim"].startswith("Not covered by ") and "on the boundary - check: 4.4 m outside its edge" in f["claim"]
+
+
+def test_no_bare_near_boundary_status_and_labels_follow():
+    from retrofit_agent import labelling
+    assert labelling.CONSTRAINT_STATUS == {"applies", "none_found"}
+    assert "near_boundary" in labelling._validate_item("constraints/listed", "article_4", "near_boundary A4:1")
+    exp = labelling.constraint_expectation(A4_EDGE_OUTSIDE)
+    assert exp["article_4"] == {"status": "applies", "ids": [HMO_A4]}
+    exp = labelling.constraint_expectation(CA_EDGE)
+    assert exp["conservation_area"] == {"status": "applies", "ids": ["CA:44015792"]}
 
 
 def test_assessments_assume_a_boundary_designation_may_apply():
@@ -197,4 +215,4 @@ def test_near_boundary_ids_feed_the_claim_check():
     outs = [tools.get_planning_constraints(CA_EDGE), tools.assess_solar_pv(CA_EDGE)]
     near = grounding.near_boundary_ids(outs)
     assert {"CA:44015792", "A4:7010009961"} <= near
-    assert not near & {r["id"] for r in outs[0]["result"]["article_4"]["records"]}
+    assert HMO_A4 not in near   # a clear hit of the same kind is not part of the boundary check

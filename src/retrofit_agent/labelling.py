@@ -10,9 +10,9 @@ Import  validates every row (all-or-nothing) and writes
 Expectation syntax (drafted_expected and my_verdict): items separated by " | ", each "key=value".
   conservation_area=applies CA:44015806 | article_4=applies A4:7010009961 A4:7010009964
   listed_building=none_found | flood_zone=applies FZ:Flood_Zones_2_3_Rivers_and_Sea.116654
-  conservation_area=near_boundary CA:... (within NEAR_BOUNDARY_M of its edge: "on the boundary - check")
-  flood_zone is always the zone at the point (applies FZ:... / none_found); a near zone edge is shown
-  in tool_facts as a check note beside it, e.g. "Flood Zone 3 (4.0 m inside the Zone 2 edge - check)".
+  Constraints are always applies / none_found at the UPRN point. A designation edge within
+  NEAR_BOUNDARY_M is shown in tool_facts as a check note beside it ("4.4 m outside its edge",
+  "Flood Zone 3 (4.0 m inside the Zone 2 edge - check)"), never as a status of its own.
   heat_pump=possible | solar_pv=needs_planning_permission | wall_insulation=constrained
   uprns=100120816370 100120816371 (street questions) | behaviour=free text (refusals, street questions)
 my_verdict: "agree" accepts the drafted expectation; otherwise give only the keys you change.
@@ -38,7 +38,7 @@ COLUMNS = ["id", "type", "question", "uprn", "tool_facts", "drafted_expected", "
 
 CONSTRAINT_KEYS = {"conservation_area": ("CA:",), "article_4": ("A4:",), "listed_building": ("NHLE:",),
                    "flood_zone": ("FZ:",)}
-CONSTRAINT_STATUS = {"applies", "near_boundary", "none_found"}   # near_boundary: RULE:NEAR-BOUNDARY
+CONSTRAINT_STATUS = {"applies", "none_found"}   # from the UPRN point; near edges are notes (RULE:NEAR-BOUNDARY)
 MEASURES = {
     "heat_pump": {"good", "possible", "constrained", "already_installed"},
     "solar_pv": {"good", "needs_planning_permission", "constrained", "poor", "no_own_roof", "unknown"},
@@ -56,12 +56,10 @@ def constraint_expectation(uprn: int) -> dict:
     exp = {}
     for k in CONSTRAINT_KEYS:
         v = r[k]
-        if k == "flood_zone":   # the zone at the point; a near edge is a note beside it, not a status
-            exp[k] = {"status": v["status"], "ids": [x["id"] for x in v.get("records", [])],
-                      "zone": v["zone"], "summary": v["summary"]}
-        else:
-            exp[k] = {"status": v["status"],
-                      "ids": [x["id"] for x in v.get("records", []) + v.get("near_boundary", [])]}
+        # status and ids from the UPRN point; a near edge is a note beside them (tool_facts), not a status
+        exp[k] = {"status": v["status"], "ids": [x["id"] for x in v.get("records", [])]}
+        if k == "flood_zone":
+            exp[k].update(zone=v["zone"], summary=v["summary"])
     return exp
 
 
@@ -189,7 +187,7 @@ def _validate_item(qtype: str, key: str, value: str) -> str | None:
         status, *ids = value.split()
         if status not in CONSTRAINT_STATUS:
             return f"{key}: status must be one of {sorted(CONSTRAINT_STATUS)}, got {status!r}"
-        if status in ("applies", "near_boundary") and not ids:
+        if status == "applies" and not ids:
             return f"{key}={status} needs at least one record id"
         if status == "none_found" and ids:
             return f"{key}=none_found takes no ids"

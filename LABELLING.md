@@ -45,15 +45,14 @@ note it rather than labelling against a rule that doesn't exist yet.
 
 ### Constraints (every home question)
 
-Each constraint is `applies <ids>`, `near_boundary <ids>` or `none_found`. `near_boundary` (added
-2026-12-03): the home's UPRN point is within `NEAR_BOUNDARY_M` (config, 5 m, confirmed) of the edge of
-the conservation area or Article 4 area, and the tools report "on the boundary - check" with the
-distance, never a clean in/out (`RULE:NEAR-BOUNDARY`). List the ids of the designations whose edge is
-near. Listed buildings have no `near_boundary` state.
-
-**flood_zone** is always the zone the data puts the home in (`applies <ids>` for Zone 2/3, or
-`none_found` for Zone 1). A near zone edge does not replace it: `tool_facts` shows it as a note
-beside the zone, e.g. "Flood Zone 3 (4.0 m inside the Zone 2 edge - check)".
+Each constraint is `applies <ids>` or `none_found`, judged at the home's UPRN point. Near-boundary
+notes (2026-12-03, `RULE:NEAR-BOUNDARY`): when the point is within `NEAR_BOUNDARY_M` (config, 5 m,
+confirmed) of a conservation area, Article 4 area or flood zone edge, `tool_facts` adds "on the
+boundary - check" with the distance and side beside the status, e.g. "in CA:… (2.9 m inside its
+edge - check)", "not covered by A4:… (4.4 m outside its edge)", "Flood Zone 3 (4.0 m inside the Zone 2
+edge - check)". The note never replaces the status, so label the status and ids at the point as
+usual. A designation the home is just outside is not listed under `applies`. There is no
+`near_boundary` status, and the import rejects one. Listed buildings have no near-boundary note.
 
 - **conservation_area**: the home's position (OS Open UPRN point) is inside the conservation area
   polygon. Id: `CA:<planning.data entity>`.

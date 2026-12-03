@@ -29,7 +29,8 @@ def after_str(kind, v):
     """What the tools report now: the zone / designations the home is in, plus any near-edge note."""
     if kind == "flood_zone":
         return v["summary"]               # e.g. "Flood Zone 3 (4.0 m inside the Zone 2 edge - check)"
-    parts = [f"in {r['id']}" for r in v.get("records", [])]
+    near = {n["id"] for n in v["near_boundary"]}
+    parts = [f"in {r['id']}" for r in v.get("records", []) if r["id"] not in near]
     parts += [f"{'in' if n['side'] == 'inside' else 'not in'} {n['id']} ({n['distance_m']} m {n['side']} its edge - check)"
               for n in v["near_boundary"]]
     return "; ".join(parts)
