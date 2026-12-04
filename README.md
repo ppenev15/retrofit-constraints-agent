@@ -66,8 +66,10 @@ question ─► (local) address → UPRN ─► small model: extract ─► smal
 ## Run
 
 ```bash
-cp .env.example .env              # EPC_BEARER_TOKEN, OPENROUTER_API_KEY
-make up                           # PostGIS container retrofit-db on 127.0.0.1:5433 (base image pinned by digest)
+cp .env.example .env              # EPC_BEARER_TOKEN, OPENROUTER_API_KEY, OS_API_KEY, and two random DB
+                                  # passwords: POSTGRES_PASSWORD (owner) and RETROFIT_RO_PASSWORD (app)
+make up                           # retrofit-db on 127.0.0.1:5433: PostgreSQL 17 / PostGIS 3.5 (postgis/postgis:17-3.5,
+                                  # pinned by digest) + the OSTN15 grid
 make data                         # download → extract → fetch constraints + EPC → load (+ db-roles)
 make test                         # unit + tool tests (no LLM)
 make tools                        # every tool on 3 example homes (no LLM)
@@ -146,7 +148,8 @@ step). It serves on 127.0.0.1 only, and there is no host option.
   - Errors reach the browser as short generic messages. The details go to the server log.
 - **Database roles**: the app, the tools, the tests and the report scripts connect as `retrofit_ro`.
   It is not a superuser, has SELECT on schema `src` only, and uses read-only transactions. Only
-  `make load` uses the owner role, and it recreates `retrofit_ro` and its grants on every load.
+  `make load` uses the owner role, and it recreates `retrofit_ro` and its grants on every load. Both
+  passwords are random and read from `.env`. Compose, the Makefile and the code hold none.
   `make db-roles` runs just that step.
 - **Addresses** are hidden by default: labels are `UPRN n` and every response is pseudonymized.
   `make web SHOW_ADDRESSES=1` shows them, for private local use only. In the default mode, screenshots

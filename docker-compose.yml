@@ -4,23 +4,24 @@ name: retrofit-constraints-agent
 
 services:
   db:
-    # postgis/postgis:16-3.4 + the OSTN15 grid (docker/db/Dockerfile)
+    # postgis/postgis:17-3.5 (pinned by digest) + the OSTN15 grid (docker/db/Dockerfile)
     build: docker/db
-    image: retrofit-db:16-3.4-ostn15
+    image: retrofit-db:17-3.5-ostn15
     container_name: retrofit-db
     environment:
       POSTGRES_DB: retrofit
       POSTGRES_USER: retrofit
-      POSTGRES_PASSWORD: retrofit   # local-only, bound to 127.0.0.1; owner role, used by make load only
-      # The app connects as the read-only role retrofit_ro (make db-roles; see config.py).
+      # Owner role (make load only), random password from .env; docker compose reads .env itself.
+      # The app connects as the read-only role retrofit_ro (RETROFIT_RO_PASSWORD; make db-roles).
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env (see .env.example)}
     ports:
       - "127.0.0.1:5433:5432"
     volumes:
-      - retrofit_pgdata:/var/lib/postgresql/data
+      - retrofit_pgdata17:/var/lib/postgresql/data   # PostgreSQL 17 data (16 data cannot be reused)
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U retrofit -d retrofit"]
       interval: 5s
       retries: 20
 
 volumes:
-  retrofit_pgdata:
+  retrofit_pgdata17:

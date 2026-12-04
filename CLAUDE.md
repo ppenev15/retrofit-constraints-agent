@@ -29,6 +29,7 @@ eval labels.
 - **UPRNs** are public location identifiers (OS Open UPRN publishes their coordinates). Public
   material of EPC values or verdicts uses `make web DEMO=1` only.
 - **DB roles**: the app, tools, tests and scripts use the read-only `retrofit_ro` (`DATABASE_URL`).
+  Passwords come from `.env` (`POSTGRES_PASSWORD`, `RETROFIT_RO_PASSWORD`). Never hard-code them.
   Only `scripts/load.py` uses the owner role (`ADMIN_DATABASE_URL`). Don't give the app write access.
 - **PVGIS**: sends only the centre of the home's 100 m grid cell, at 1 kWp. Never send a home's
   coordinates.
@@ -115,8 +116,10 @@ eval labels.
   commit email set to the GitHub noreply address with history rewritten; security headers/CSP;
   same-origin `/api` and `/tiles`; image-only tile proxy; a missing LLM cost raises `CostUnknown`;
   tool arguments checked against schemas with caps (40 calls, 8K/100K chars); read-only DB role;
-  generic browser errors; Postgres image pinned by digest (same image, PG 16.4). Open: moving to
-  16-3.5 for newer Postgres, the weak owner password.
+  generic browser errors. DB (2026-12-04): random owner and app passwords from `.env`;
+  `postgis/postgis:17-3.5` pinned by digest (PG 17.5, PostGIS 3.5.2, PROJ 7.2.1), new volume
+  `retrofit_pgdata17`. The old PG 16 volume is kept for rollback until the owner removes it. Tool
+  results for all 475 homes and all map layers were byte-identical before and after.
 
 ## Next steps
 
