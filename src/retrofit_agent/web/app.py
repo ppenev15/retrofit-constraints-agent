@@ -24,6 +24,12 @@ Public demo mode (DEMO_SYNTHETIC_EPC=1, see synthetic.py): every EPC attribute i
 labelled as such in /api/config, /api/home, /api/ask and the UI; address search and show_addresses
 are refused.
 
+Browser hardening (every response): a Content-Security-Policy (scripts only from this server and the
+pinned MapLibre build; frame-ancestors 'none'), X-Frame-Options DENY, X-Content-Type-Options nosniff,
+Referrer-Policy no-referrer. /api/* and /tiles/* refuse cross-site requests (Sec-Fetch-Site; /tiles only
+same-origin), so another web page cannot use the server, e.g. spend the OS key through <img> tags.
+Errors: the browser gets short generic messages; details go to the server log only.
+
 Privacy:
 - Ask the AI sends only a fixed question template with the UPRN. The browser cannot send free text
   to the LLM, and llm.check_outgoing still refuses any request with an EPC address or postcode.
@@ -36,6 +42,7 @@ from __future__ import annotations
 import copy
 import datetime
 import json
+import logging
 import os
 import re
 import threading
@@ -60,6 +67,22 @@ from retrofit_agent.db import connect as _conn
 from retrofit_agent.rules import RULES, rule_citation
 
 HOST = "127.0.0.1"   # never bind anything else: EPC data and a paid LLM key sit behind this server
+log = logging.getLogger("retrofit_agent.web")
+
+MAPLIBRE = "https://unpkg.com/maplibre-gl@5.24.1/dist/"   # index.html loads it with SRI hashes
+OSM_TILES = "https://tile.openstreetmap.org"
+CSP = "; ".join([
+    "default-src 'self'",
+    f"script-src 'self' {MAPLIBRE}",
+    f"style-src 'self' {MAPLIBRE}",                      # no inline styles: app.js sets el.style (CSSOM)
+    f"img-src 'self' data: blob: {OSM_TILES}",
+    f"connect-src 'self' {OSM_TILES}",                   # MapLibre fetches raster tiles
+    "worker-src blob:", "child-src blob:",               # MapLibre's worker is a blob: URL
+    "object-src 'none'", "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'",
+])
+SECURITY_HEADERS = {"Content-Security-Policy": CSP, "X-Frame-Options": "DENY",
+                    "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}
+TILE_TYPES = {"image/png", "image/jpeg"}   # the only upstream content types the OS proxy passes on
 STATIC = Path(__file__).parent / "static"
 
 TRANSFORM_NOTE = ("EPSG:27700 to EPSG:4326 in PostGIS with OSTN15 (PROJ grid uk_os_OSTN15_NTv2_OSGBtoETRS.tif, "
@@ -209,8 +232,9 @@ class Verdicts:
                                       "counts": dict(cnt)} for b, cnt in d.items()}
                               for m, d in by_bldg.items()}
             self.status = "ready"
-        except Exception as e:  # noqa: BLE001 - reported to the UI
-            self.error, self.status = f"{type(e).__name__}: {e}", "error"
+        except Exception:  # noqa: BLE001 - details to the server log, a generic message to the UI
+            log.exception("tool verdicts failed")
+            self.error, self.status = "verdicts failed; see the server log", "error"
 
 
 # --------------------------------------------------------------------------- Ask the AI guard
@@ -309,15 +333,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Host header check: blocks DNS-rebinding pages from reaching this server through a browser.
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=s.allowed_hosts)
 
+    def from_this_page(request: Request, allowed: tuple[str, ...]) -> bool:
+        """Browsers send Sec-Fetch-Site; without it (curl, tests, old browsers) a foreign Origin or
+        Referer still refuses. The page itself sends no Referer (Referrer-Policy: no-referrer)."""
+        site = request.headers.get("sec-fetch-site")
+        if site is not None:
+            return site in allowed
+        for h in ("origin", "referer"):
+            v = request.headers.get(h)
+            if v and not any(v == o or v.startswith(o + "/") for o in origins):
+                return False
+        return True
+
     @app.middleware("http")
-    async def same_origin_posts(request: Request, call_next):
+    async def same_origin_only(request: Request, call_next):
+        path = request.url.path
         # A POST must come from this page: no foreign Origin, and a custom header that cross-site pages
         # can only send after a CORS preflight, which this server never approves.
         if request.method not in ("GET", "HEAD"):
             origin = request.headers.get("origin")
             if (origin and origin not in origins) or request.headers.get("x-retrofit-ui") != "1":
-                return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
-        return await call_next(request)
+                return JSONResponse({"detail": "cross-origin request refused"}, status_code=403,
+                                    headers=SECURITY_HEADERS)
+        # Tiles: only this page's own requests. API: also "none" (typed into the address bar).
+        if (path.startswith("/tiles/") and not from_this_page(request, ("same-origin",))) or \
+                (path.startswith("/api/") and not from_this_page(request, ("same-origin", "none"))):
+            return JSONResponse({"detail": "cross-origin request refused"}, status_code=403,
+                                headers=SECURITY_HEADERS)
+        response = await call_next(request)
+        for k, v in SECURITY_HEADERS.items():
+            response.headers.setdefault(k, v)
+        return response
+
+    @app.exception_handler(Exception)
+    async def internal_error(request: Request, exc: Exception):
+        # Generic text to the browser (no exception text, paths or stack); the details go to the log.
+        log.error("unhandled error on %s %s", request.method, request.url.path, exc_info=exc)
+        return JSONResponse({"detail": "internal error; see the server log"}, status_code=500,
+                            headers=SECURITY_HEADERS)
 
     # ------------------------------------------------------------------ static + config
 
@@ -590,10 +643,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             run = agent.answer(ASK_TEMPLATES[body.measure].format(home=f"UPRN {body.uprn}"))
         except llm.BudgetExceeded as e:
             raise HTTPException(402, str(e)) from None
-        except llm.PrivacyViolation as e:
-            raise HTTPException(500, str(e)) from None
-        except llm.LLMUnavailable as e:
-            raise HTTPException(503, str(e)) from None
+        except llm.PrivacyViolation:
+            log.warning("Ask refused by the privacy guard (UPRN %s)", body.uprn)
+            raise HTTPException(500, "refused by the privacy guard; nothing was sent") from None
+        except llm.LLMUnavailable:
+            raise HTTPException(503, "LLM unavailable: OPENROUTER_API_KEY not set or RETROFIT_ALLOW_LLM=0") from None
         finally:
             guard.release()
         cites: dict[str, dict] = {}
@@ -638,8 +692,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(429, "OS rate limit reached", headers={"Retry-After": "10"})
         if r.status_code != 200:
             raise HTTPException(502, f"OS tile request failed ({r.status_code})")
-        return Response(r.content, media_type=r.headers.get("content-type", "image/png"),
-                        headers={"Cache-Control": "private, max-age=86400"})
+        # Only an image is passed on, with its type set here: an upstream HTML or script body is never
+        # served from this origin.
+        ctype = r.headers.get("content-type", "").split(";")[0].strip().lower()
+        if ctype not in TILE_TYPES:
+            log.warning("OS tile response with content type %r refused", ctype[:60])
+            raise HTTPException(502, "OS tile request failed (not an image)")
+        return Response(r.content, media_type=ctype, headers={"Cache-Control": "private, max-age=86400"})
 
     return app
 

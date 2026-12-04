@@ -16,8 +16,15 @@ EXTRACT = DATA / "extract"   # clipped open-data extracts (gitignored, reproduci
 EPC_DIR = DATA / "epc"       # EPC certificate JSON - NEVER committed
 CACHE_DIR = DATA / "cache"   # PVGIS + LLM result caches
 
+# Two roles. The app, tools, tests and report scripts connect as `retrofit_ro`: no superuser, SELECT
+# on schema src only, read-only transactions. Only the loader (scripts/load.py) uses the owner role
+# `retrofit`, and it (re)creates the read-only role and its grants on every load (`make db-roles`
+# does only that step).
 DATABASE_URL = os.environ.get(
-    "RETROFIT_DATABASE_URL", "postgresql://retrofit:retrofit@127.0.0.1:5433/retrofit"
+    "RETROFIT_DATABASE_URL", "postgresql://retrofit_ro:retrofit_ro@127.0.0.1:5433/retrofit"
+)
+ADMIN_DATABASE_URL = os.environ.get(
+    "RETROFIT_ADMIN_DATABASE_URL", "postgresql://retrofit:retrofit@127.0.0.1:5433/retrofit"
 )
 
 # Study area in EPSG:27700 (British National Grid): Jericho + Osney Town, Oxford.

@@ -11,7 +11,8 @@ services:
     environment:
       POSTGRES_DB: retrofit
       POSTGRES_USER: retrofit
-      POSTGRES_PASSWORD: retrofit   # local-only, bound to 127.0.0.1
+      POSTGRES_PASSWORD: retrofit   # local-only, bound to 127.0.0.1; owner role, used by make load only
+      # The app connects as the read-only role retrofit_ro (make db-roles; see config.py).
     ports:
       - "127.0.0.1:5433:5432"
     volumes:

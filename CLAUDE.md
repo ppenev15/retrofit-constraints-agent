@@ -22,8 +22,14 @@ eval labels.
   ("7 Example Street"). `tests/test_no_epc_addresses.py` fails on any tracked or staged file containing an
   EPC address or postcode. It has caught real addresses in comments and tests several times.
 - **LLM privacy**: homes go to the LLM by UPRN only, and no address or postcode ever leaves the
-  machine. `privacy.py` pseudonymizes questions and trims tool output, and `llm.check_outgoing`
-  refuses any request containing an EPC address or postcode. `tests/test_llm_privacy.py` covers this.
+  machine. EPC certificate numbers go only as `EPC:local-<hash>` aliases (HMAC, key in
+  `data/epc_alias.key`), and code maps them back locally. `privacy.py` pseudonymizes questions and
+  trims tool output, and `llm.check_outgoing` refuses any request containing an EPC address, postcode
+  or real certificate number. `tests/test_llm_privacy.py` and `tests/test_security.py` cover this.
+- **UPRNs** are public location identifiers (OS Open UPRN publishes their coordinates). Public
+  material of EPC values or verdicts uses `make web DEMO=1` only.
+- **DB roles**: the app, tools, tests and scripts use the read-only `retrofit_ro` (`DATABASE_URL`).
+  Only `scripts/load.py` uses the owner role (`ADMIN_DATABASE_URL`). Don't give the app write access.
 - **PVGIS**: sends only the centre of the home's 100 m grid cell, at 1 kWp. Never send a home's
   coordinates.
 - **Citations**: a constraint is never stated without its record id. A claim without a valid id is
@@ -57,7 +63,7 @@ eval labels.
 
 ## Commands
 
-`make up | data | load | test | tools | demo | eval | eval-labels | eval-import | bench | bench-panel | boundary-report | aggregates | listed-report | web | proj-grid`
+`make up | data | load | db-roles | test | tools | demo | eval | eval-labels | eval-import | bench | bench-panel | boundary-report | aggregates | listed-report | web | proj-grid`
 
 - Tests: `make test` (sets `RETROFIT_ALLOW_LLM=0`). DB-backed tests need `retrofit-db` up.
 - Web: `make web BUDGET=0.20` serves http://127.0.0.1:8765 (loopback only; no BUDGET means Ask the AI
@@ -103,6 +109,14 @@ eval labels.
 - Reloading with OSTN15 moved 3 homes at flood-zone edges (2 now outside FZ2, 1 has a different FZ3
   record id). None is in the eval.
 - Eval: 32 questions, all `unchecked`. `data/eval/labelling.csv` has been exported for the owner.
+
+- Security review (2026-12-04, `docs/security-review.md`, untracked through `.git/info/exclude`):
+  fixed. Certificate aliases; cached responses holding real certificate numbers deleted (23 of 81);
+  commit email set to the GitHub noreply address with history rewritten; security headers/CSP;
+  same-origin `/api` and `/tiles`; image-only tile proxy; a missing LLM cost raises `CostUnknown`;
+  tool arguments checked against schemas with caps (40 calls, 8K/100K chars); read-only DB role;
+  generic browser errors; Postgres image pinned by digest (same image, PG 16.4). Open: moving to
+  16-3.5 for newer Postgres, the weak owner password.
 
 ## Next steps
 

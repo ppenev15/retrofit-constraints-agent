@@ -7,7 +7,10 @@ request was billed), never computed from a local price table; the generation id 
 can be checked against GET /api/v1/generation.
 
 Privacy guard: every request is scanned with privacy.find_leaks before it is sent; a request that
-contains an EPC address or postcode raises PrivacyViolation and nothing is sent.
+contains an EPC address, postcode or real certificate number raises PrivacyViolation and nothing is sent.
+
+Spend: a billed response without `usage.cost` raises CostUnknown and stops every later billed call in
+the process (it is never counted as $0).
 
 Hard safety switch: no network call is made unless OPENROUTER_API_KEY is set AND
 RETROFIT_ALLOW_LLM is not "0". With no key every call raises LLMUnavailable.
@@ -44,14 +47,15 @@ class LLMUnavailable(RuntimeError):
 
 
 class PrivacyViolation(RuntimeError):
-    """An outgoing request contained an EPC address or postcode. Nothing was sent."""
+    """An outgoing request contained an EPC address, postcode or certificate number. Nothing was sent."""
 
 
 def check_outgoing(messages: list[dict], tools: list[dict] | None) -> None:
     from retrofit_agent import privacy
     hits = privacy.find_leaks([messages, tools])
     if hits:  # count only: the message itself may end up in logs or screenshots
-        raise PrivacyViolation(f"{len(hits)} EPC address/postcode match(es) in outgoing LLM request; not sent")
+        raise PrivacyViolation(f"{len(hits)} EPC address/postcode/certificate-number match(es) in outgoing "
+                               "LLM request; not sent")
 
 
 @dataclass
@@ -167,6 +171,13 @@ def complete(role: str, messages: list[dict], tools: list[dict] | None = None,
         raw, cached = p.chat(model, messages, tools, temperature, max_tokens,
                              response_format=response_format, cache=prompt_cache,
                              provider_pin=provider_pin), False
+        if not isinstance((raw.get("usage") or {}).get("cost"), (int, float)):
+            # Billed, but the spend is unknown: stop here rather than count it as $0. Not cached.
+            with _budget_lock:
+                _budget["cost_unknown"] = True
+            _log_unknown_cost(role, model, raw, run_id)
+            raise CostUnknown(f"{model} response has no usage.cost; spend unknown, further LLM calls refused "
+                              "in this process")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(raw))
     usage = raw.get("usage") or {}
@@ -185,6 +196,10 @@ class BudgetExceeded(RuntimeError):
     pass
 
 
+class CostUnknown(BudgetExceeded):
+    """A billed response carried no usage.cost. Raised for that call and for every later billed call."""
+
+
 # RETROFIT_BUDGET_USD sets a per-process spend cap (e.g. for make demo); set_budget() overrides it.
 _budget: dict = {"limit": float(os.environ["RETROFIT_BUDGET_USD"]) if os.environ.get("RETROFIT_BUDGET_USD")
                  else None, "spent": 0.0}
@@ -200,6 +215,8 @@ def set_budget(usd: float | None) -> None:
 
 def _check_budget() -> None:
     with _budget_lock:
+        if _budget.get("cost_unknown"):
+            raise CostUnknown("an earlier LLM response had no usage.cost; spend unknown, not sent")
         if _budget["limit"] is not None and _budget["spent"] >= _budget["limit"]:
             raise BudgetExceeded(f"spend budget ${_budget['limit']} reached (${_budget['spent']:.4f}); not sent")
 
@@ -217,6 +234,17 @@ def _log(role: str, r: LLMResult, run_id: str | None) -> None:
                             "cost_usd": 0.0 if r.cached else r.cost_usd, "cached": r.cached,
                             "generation_id": r.generation_id, "upstream": r.upstream,
                             "latency_s": r.latency_s}) + "\n")
+
+
+def _log_unknown_cost(role: str, model: str, raw: dict, run_id: str | None) -> None:
+    usage = raw.get("usage") or {}
+    USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(USAGE_LOG, "a") as f:
+        f.write(json.dumps({"ts": time.time(), "run_id": run_id, "role": role, "model": raw.get("model", model),
+                            "prompt_tokens": usage.get("prompt_tokens", 0),
+                            "completion_tokens": usage.get("completion_tokens", 0),
+                            "cost_usd": None, "cost_unknown": True, "cached": False,
+                            "generation_id": raw.get("id"), "upstream": raw.get("provider")}) + "\n")
 
 
 def map_parallel(fn, items: list, max_workers: int = 6) -> list:

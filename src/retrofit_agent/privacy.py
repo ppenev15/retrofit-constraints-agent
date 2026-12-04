@@ -7,8 +7,12 @@ this machine; addresses are filled in locally for display only.
                         "<postcode>" (used on the user's question before it is sent).
 - `for_llm(tool_out)`   the tool output as the LLM sees it: result + facts only (no citation metadata), no
                         address/postcode fields, no "Address:" fact, then pseudonymized as a final pass.
-- `find_leaks(obj)`     every EPC address/postcode found in any string inside obj (JSON strings are
-                        parsed and searched too). llm.complete refuses to send a request with any hit.
+- `alias_certs(text)`   every real EPC certificate number -> "local-<hash>" (an HMAC under a random local
+                        key, data/epc_alias.key). A certificate number is a public key to the address
+                        (GOV.UK "Find an energy certificate"), so it never goes to the LLM either.
+- `unalias(text)`       local only: "local-<hash>" -> the real certificate number (claim ids for display).
+- `find_leaks(obj)`     every EPC address/postcode/certificate number found in any string inside obj (JSON
+                        strings are parsed and searched too). llm.complete refuses to send a request with any hit.
 - `localize(text)`      local display only: "UPRN <n>" -> "<address> (UPRN <n>)".
 
 Address matching uses "core" forms per home: the address without its flat prefix, house number +
@@ -20,13 +24,17 @@ from __future__ import annotations
 
 import copy
 import functools
+import hashlib
+import hmac
 import json
+import os
 import re
+import secrets
 from dataclasses import dataclass
 
 import psycopg
 
-from retrofit_agent.config import DATABASE_URL
+from retrofit_agent.config import DATA, DATABASE_URL
 from retrofit_agent.listed_match import house_number
 
 _FLAT = re.compile(r"^(?:(?:basement|ground|first|second|third|top|garden|upper|lower)\s+(?:floor\s+)?)?"
@@ -54,18 +62,75 @@ class Identifiers:
     homes: tuple[tuple[int, str, str, str | None], ...]   # (uprn, address, street, postcode)
     cores: frozenset[str]
     postcodes: frozenset[str]
+    certs: frozenset[str] = frozenset()                   # real EPC certificate numbers
 
 
 @functools.cache
 def identifiers() -> Identifiers:
-    """All EPC addresses/postcodes in the local DB. Fails (closed) if the DB is unreachable."""
+    """All EPC addresses/postcodes/certificate numbers in the local DB. Fails (closed) if the DB is
+    unreachable."""
     with psycopg.connect(DATABASE_URL) as c:
-        rows = c.execute("SELECT uprn, address, street, postcode FROM src.home").fetchall()
+        rows = c.execute("SELECT uprn, address, street, postcode, certificate_number FROM src.home").fetchall()
     cores = set()
-    for _, a, s, _ in rows:
+    for _, a, s, _, _ in rows:
         cores |= core_addresses(a, s)
-    return Identifiers(tuple(rows), frozenset(cores),
-                       frozenset(p.upper() for _, _, _, p in rows if p))
+    return Identifiers(tuple(r[:4] for r in rows), frozenset(cores),
+                       frozenset(p.upper() for _, _, _, p, _ in rows if p),
+                       frozenset(cn for *_, cn in rows if cn))
+
+
+# --------------------------------------------------------------------------- certificate aliases
+
+ALIAS_KEY = DATA / "epc_alias.key"   # gitignored (data/); random, created once per machine
+ALIAS_PREFIX = "local-"
+_ALIAS_RE = re.compile(rf"{ALIAS_PREFIX}[0-9a-f]{{16}}")
+
+
+@functools.cache
+def _alias_key() -> bytes:
+    if not ALIAS_KEY.exists():
+        ALIAS_KEY.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(ALIAS_KEY, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_hex(32))
+    return bytes.fromhex(ALIAS_KEY.read_text().strip())
+
+
+def cert_alias(cert: str) -> str:
+    """Stable local alias of a certificate number: "local-" + 16 hex of HMAC-SHA256 under the local key.
+    Not reversible without the key, so the LLM side cannot look the certificate up."""
+    return ALIAS_PREFIX + hmac.new(_alias_key(), cert.encode(), hashlib.sha256).hexdigest()[:16]
+
+
+@functools.cache
+def _alias_map(certs: frozenset[str]) -> dict[str, str]:
+    return {cert_alias(c): c for c in certs}
+
+
+@functools.cache
+def _cert_re(certs: frozenset[str]) -> re.Pattern | None:
+    """Every certificate number, also with its dashes left out or replaced by spaces."""
+    if not certs:
+        return None
+    alts = "|".join(r"[-\s]?".join(re.escape(p) for p in c.split("-"))
+                    for c in sorted(certs, key=len, reverse=True))
+    return re.compile(rf"(?<![0-9A-Za-z])(?:{alts})(?![0-9A-Za-z])")
+
+
+def alias_certs(text: str, ids: Identifiers | None = None) -> str:
+    """Every real EPC certificate number in text -> its local alias (so "EPC:<cert>" -> "EPC:local-...")."""
+    ids = ids or identifiers()
+    pat = _cert_re(ids.certs)
+    if pat is None:
+        return text
+    canon = {re.sub(r"[-\s]", "", c): c for c in ids.certs}
+    return pat.sub(lambda m: cert_alias(canon[re.sub(r"[-\s]", "", m.group(0))]), text)
+
+
+def unalias(text: str, ids: Identifiers | None = None) -> str:
+    """Local display only: each "local-<hash>" alias -> the real certificate number. Unknown aliases stay."""
+    amap = _alias_map((ids or identifiers()).certs)
+    return _ALIAS_RE.sub(lambda m: amap.get(m.group(0), m.group(0)), text)
 
 
 @functools.cache
@@ -108,12 +173,17 @@ def _strings(obj):
             yield from _strings(v)
 
 
-def find_leaks(obj, ids: Identifiers | None = None) -> set[str]:
-    """EPC core addresses and postcodes found anywhere in obj (strings, dicts, lists, JSON strings)."""
+def find_leaks(obj, ids: Identifiers | None = None, certs: bool = True) -> set[str]:
+    """EPC core addresses, postcodes and (certs=True) certificate numbers found anywhere in obj (strings,
+    dicts, lists, JSON strings). certs=False: for local browser responses in private mode, which show
+    real certificate ids by design."""
     ids = ids or identifiers()
+    cert_re = _cert_re(ids.certs) if certs else None
     hits: set[str] = set()
     for s in _strings(obj):
         hits |= find_in_text(s, ids.cores, ids.postcodes)
+        if cert_re is not None:
+            hits |= set(cert_re.findall(s))
     return hits
 
 
@@ -173,14 +243,14 @@ def _drop_address_fields(obj):
 
 
 def for_llm(tool_out: dict) -> str:
-    """Tool output as sent to the LLM (JSON string): UPRNs and open-data ids only."""
+    """Tool output as sent to the LLM (JSON string): UPRNs, open-data ids and certificate aliases only."""
     out = _drop_address_fields(copy.deepcopy(tool_out))
     # Trim: the model needs the verdict fields and the facts with their ids. Citation metadata (source
     # names, URLs, licences) stays local; it was ~65% of each tool output.
     out = {k: v for k, v in out.items() if k in ("result", "facts", "error")}
     if isinstance(out.get("facts"), list):
         out["facts"] = [f for f in out["facts"] if not str(f.get("claim", "")).startswith("Address:")]
-    return pseudonymize(json.dumps(out, default=str))
+    return alias_certs(pseudonymize(json.dumps(out, default=str)))
 
 
 def localize(text: str) -> str:

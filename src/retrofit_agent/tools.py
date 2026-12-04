@@ -620,15 +620,17 @@ TOOLS = {
     "assess_wall_insulation": assess_wall_insulation,
 }
 
-_UPRN = {"type": "object", "properties": {"uprn": {"type": "integer", "description": "12-digit OS UPRN"}},
-         "required": ["uprn"]}
+_UPRN = {"type": "object", "properties": {"uprn": {"type": "integer", "description": "12-digit OS UPRN",
+                                                   "minimum": 1, "maximum": 999_999_999_999}},
+         "required": ["uprn"], "additionalProperties": False}
 TOOL_SCHEMAS = [
     {"type": "function", "function": {
         "name": "search_homes",
         "description": "List homes in the study area (Jericho and Osney Town, Oxford) on a street. Returns UPRNs only (no addresses).",
         "parameters": {"type": "object", "properties": {
             "street": {"type": "string", "description": "Street name, e.g. 'Cardigan Street'"},
-            "limit": {"type": "integer", "default": 50}}, "required": ["street"]}}},
+            "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 50}},
+            "required": ["street"], "additionalProperties": False}}},
     {"type": "function", "function": {
         "name": "get_home_profile", "description": "EPC and building facts for one home.",
         "parameters": _UPRN}},

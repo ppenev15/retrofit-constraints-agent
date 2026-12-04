@@ -254,7 +254,7 @@ def test_home_constraints_and_tool_facts(client):
     for f in facts:
         assert f["cite"] and all(c in h["citations"] for c in f["cite"]), f
     assert not any(f["claim"].startswith("Address:") for f in facts)
-    assert not privacy.find_leaks(r.text)
+    assert not privacy.find_leaks(r.text, certs=False)
 
 
 def test_home_flood_zone(client):
@@ -282,7 +282,7 @@ def test_building_lists_flats(client):
     b = r.json()
     assert len(b["homes"]) == n and b["cite"] == f"OSB:{bid}"
     assert all(h["label"] == f"UPRN {h['uprn']}" for h in b["homes"])
-    assert not privacy.find_leaks(r.text)
+    assert not privacy.find_leaks(r.text, certs=False)
     assert client.get("/api/building/nope").status_code == 404
 
 
@@ -297,7 +297,7 @@ def test_search_by_uprn_and_address(client):
     assert LISTED_WALTON in got
     for u in got:  # a whole-number match only: "14" must not find "114"
         assert db_one("SELECT address ~* %s FROM src.home WHERE uprn = %s", rf"\m{number}\M", u)[0], u
-    assert not privacy.find_leaks(r.text)  # labels are UPRNs unless show_addresses
+    assert not privacy.find_leaks(r.text, certs=False)  # labels are UPRNs unless show_addresses
 
 
 def test_search_is_post_only_and_same_origin(client):
@@ -338,7 +338,7 @@ def test_cite_lookup_for_every_constraint_kind(client):
         assert r.status_code == 200, cid
         if prefix in ("CA:", "A4:", "OSB:", "EPC:"):
             assert r.json()["geometry"]["type"] in ("Point", "MultiPolygon", "Polygon"), cid
-        assert not privacy.find_leaks(r.text)
+        assert not privacy.find_leaks(r.text, certs=False)
     fz = client.get(f"/api/home/{OSNEY_FZ3}").json()["constraints"]["result"]["flood_zone"]["records"][0]["id"]
     assert client.get(f"/api/cite/{fz}").json()["geometry"]["type"] == "MultiPolygon"
 
@@ -452,7 +452,7 @@ def test_ask_runs_agent_with_uprn_only(make_client, fake_llm):
         assert all(i in a["citations"] for i in c_["ids"])
     assert p.requests and all(not privacy.find_leaks(req) for req in p.requests)
     assert '"address"' not in json.dumps(p.requests)
-    assert not privacy.find_leaks(r.text)
+    assert not privacy.find_leaks(r.text, certs=False)
 
 
 def test_ask_sends_boundary_facts_and_drops_clean_claims(make_client, fake_llm, monkeypatch):
@@ -682,4 +682,4 @@ def test_live_ask(monkeypatch, tmp_path):
     assert a["claims"] and a["caveat"] == agent.CAVEAT
     assert all(c_["ids"] and all(i in a["citations"] for i in c_["ids"]) for c_ in a["claims"])
     assert 0 < a["cost_usd"] <= 0.10 and a["session_spent_usd"] <= 0.10 + 0.05
-    assert not privacy.find_leaks(r.text)
+    assert not privacy.find_leaks(r.text, certs=False)

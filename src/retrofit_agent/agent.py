@@ -12,8 +12,14 @@
 5. Code renders the kept claims as text; the sentence-level grounding checker runs on that text as a
    second line of defence.
 
-Homes go to the LLM by UPRN only (see privacy.py); llm.complete refuses any request with an EPC
-address or postcode in it.
+Homes go to the LLM by UPRN only (see privacy.py); EPC certificate numbers go as local aliases
+("EPC:local-<hash>") and are mapped back to the real ids in code before validation. llm.complete
+refuses any request with an EPC address, postcode or certificate number in it.
+
+Tool calls from the model are checked against TOOL_SCHEMAS (unknown tools or arguments, wrong types and
+missing required arguments are refused and the error goes back to the model). A run makes at most
+MAX_TOOL_CALLS tool calls; one tool output sent to the LLM is at most MAX_TOOL_OUTPUT_CHARS and all of
+them together at most MAX_TOTAL_OUTPUT_CHARS. Past a limit, the model gets an error instead of the output.
 """
 from __future__ import annotations
 
@@ -24,6 +30,12 @@ from dataclasses import dataclass, field
 
 from retrofit_agent import grounding, llm, privacy
 from retrofit_agent.tools import TOOL_SCHEMAS, TOOLS, search_homes
+
+MAX_TOOL_CALLS = 40             # per run; a street question (East Street, 26 homes) needs about 27
+MAX_TOOL_OUTPUT_CHARS = 8_000    # one tool output as sent to the LLM; the largest normal one is ~4.4K
+MAX_TOTAL_OUTPUT_CHARS = 100_000  # all tool outputs of one run (they are sent again to the final call)
+MAX_STRING_ARG = 100
+_PARAMS = {t["function"]["name"]: t["function"]["parameters"] for t in TOOL_SCHEMAS}
 
 SCOPE = """Questions are about retrofit (air source heat pump, solar PV, wall insulation) and planning
 constraints (conservation area, Article 4 direction, listed building, flood zone) for homes on a few
@@ -43,7 +55,7 @@ ANSWER_SYSTEM = SCOPE + """
 
 Write the answer as JSON: {"claims": [...]}. Each claim is ONE sentence of plain
 text (no ids or brackets in the text) plus "ids": the record ids from the tool facts that support it,
-copied exactly (e.g. CA:44015795, EPC:0000-0000-0000-0000-0000, RULE:LBC, DS:flood-zone@2026-12-01).
+copied exactly (e.g. CA:44015795, EPC:local-0123456789abcdef, RULE:LBC, DS:flood-zone@2026-12-01).
 - Only state what the tool facts/results say. A claim with no supporting id will be dropped.
 - A claim that mentions a conservation area, Article 4, a listing or a flood zone must cite that
   record (CA:, A4:, NHLE:, FZ:), or the DS: id when the tool found none.
@@ -102,13 +114,61 @@ def extract_intent(question: str, run_id: str) -> dict:
         return {}
 
 
+class ToolArgError(ValueError):
+    pass
+
+
+def parse_tool_args(name: str, raw) -> dict:
+    """The model's arguments for tool `name`, checked against its JSON schema in TOOL_SCHEMAS.
+    Raises ToolArgError (sent back to the model) for an unknown tool, malformed JSON, unknown or missing
+    arguments, a wrong type or a value out of range."""
+    if name not in TOOLS or name not in _PARAMS:
+        raise ToolArgError(f"unknown tool {name!r}")
+    if isinstance(raw, str) or raw is None:
+        try:
+            args = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            raise ToolArgError("arguments are not valid JSON") from None
+    else:
+        args = raw
+    if not isinstance(args, dict):
+        raise ToolArgError("arguments must be a JSON object")
+    schema = _PARAMS[name]
+    props = schema.get("properties", {})
+    if unknown := sorted(set(args) - set(props)):
+        raise ToolArgError(f"unknown argument(s) {unknown} for {name}")
+    if missing := sorted(set(schema.get("required", [])) - set(args)):
+        raise ToolArgError(f"missing argument(s) {missing} for {name}")
+    for k, v in args.items():
+        spec = props[k]
+        if spec["type"] == "integer":
+            if not isinstance(v, int) or isinstance(v, bool):
+                raise ToolArgError(f"{k} must be an integer")
+            if not spec.get("minimum", v) <= v <= spec.get("maximum", v):
+                raise ToolArgError(f"{k} must be between {spec.get('minimum')} and {spec.get('maximum')}")
+        elif spec["type"] == "string":
+            if not isinstance(v, str) or not v.strip() or len(v) > MAX_STRING_ARG:
+                raise ToolArgError(f"{k} must be a non-empty string of at most {MAX_STRING_ARG} characters")
+    return args
+
+
 def _call_tool(name: str, args: dict) -> dict:
-    if name not in TOOLS:
-        return {"error": f"unknown tool {name}"}
+    """Run a tool with arguments already checked by parse_tool_args."""
     try:
         return TOOLS[name](**args)
     except Exception as e:  # noqa: BLE001 - errors go back to the model
         return {"error": str(e)}
+
+
+def _unalias_claims(claims: list) -> list:
+    """Local only: the model cites certificates by alias; map them back to the real ids before
+    validation (known ids come from the raw tool outputs)."""
+    out = []
+    for c in claims:
+        if isinstance(c, dict):   # anything else is not a claim
+            out.append({**c, "text": privacy.unalias(str(c.get("text", ""))),
+                        "ids": [privacy.unalias(str(i)) for i in (c.get("ids") or [])]})
+    return out
 
 
 def validate_claims(claims: list[dict], known: set[str], near_ids: frozenset[str] | set[str] = frozenset()
@@ -161,12 +221,14 @@ def answer(question: str, max_steps: int = 6, final_provider: str | None = None,
     final_cache: cache the final call's system prompt. Off by default: on single questions OpenRouter
     routes across providers and the cache was never read (see README, Inference engineering)."""
     run = AgentRun(run_id=uuid.uuid4().hex[:12], question=question)
-    run.question_sent = privacy.pseudonymize(question)  # a typed address becomes "UPRN <n>" locally
+    # a typed address becomes "UPRN <n>", a certificate number its local alias
+    run.question_sent = privacy.alias_certs(privacy.pseudonymize(question))
     run.intent = extract_intent(run.question_sent, run.run_id)
     user = f"{run.question_sent}\n\n(parsed intent: {json.dumps(run.intent)})"
 
     # Tool loop (small model).
     messages = [{"role": "system", "content": LOOP_SYSTEM}, {"role": "user", "content": user}]
+    sent: list[str] = []   # for_llm(output) of each executed call, as the model saw it
     for _ in range(max_steps):
         r = llm.complete("loop", messages, tools=TOOL_SCHEMAS, max_tokens=800, run_id=run.run_id)
         msg = r.message
@@ -175,23 +237,39 @@ def answer(question: str, max_steps: int = 6, final_provider: str | None = None,
         if not calls:
             break
         for c in calls:
-            args = json.loads(c["function"].get("arguments") or "{}")
-            out = _call_tool(c["function"]["name"], args)
-            run.tool_calls.append({"name": c["function"]["name"], "args": args})
-            run.tool_outputs.append(out)
-            messages.append({"role": "tool", "tool_call_id": c["id"], "content": privacy.for_llm(out)})
+            fn = c.get("function") or {}
+            name = str(fn.get("name"))
+            if len(run.tool_calls) >= MAX_TOOL_CALLS:
+                content = json.dumps({"error": f"tool call limit ({MAX_TOOL_CALLS}) reached; reply DONE"})
+            else:
+                try:
+                    args = parse_tool_args(name, fn.get("arguments"))
+                except ToolArgError as e:
+                    content = json.dumps({"error": str(e)})
+                else:
+                    out = _call_tool(name, args)
+                    content = privacy.for_llm(out)
+                    if len(content) > MAX_TOOL_OUTPUT_CHARS or \
+                            sum(map(len, sent)) + len(content) > MAX_TOTAL_OUTPUT_CHARS:
+                        # The model never sees this output, so none of its ids count as known.
+                        out = {"error": f"tool output too large ({len(content)} characters); ask for fewer homes"}
+                        content = json.dumps(out)
+                    run.tool_calls.append({"name": name, "args": args})
+                    run.tool_outputs.append(out)
+                    sent.append(content)
+            messages.append({"role": "tool", "tool_call_id": c.get("id"), "content": content})
 
     # Final answer (large model): question + trimmed tool evidence -> structured claims (JSON schema).
-    evidence = "\n".join(f"{tc['name']}({json.dumps(tc['args'])}) -> {privacy.for_llm(o)}"
-                         for tc, o in zip(run.tool_calls, run.tool_outputs))
+    evidence = "\n".join(f"{tc['name']}({json.dumps(tc['args'])}) -> {content}"
+                         for tc, content in zip(run.tool_calls, sent))
     r = llm.complete("answer", [{"role": "system", "content": ANSWER_SYSTEM},
                                 {"role": "user", "content": f"{user}\n\nTool results:\n{evidence or '(none)'}"}],
                      response_format=CLAIMS_FORMAT, max_tokens=2000, run_id=run.run_id,
                      prompt_cache="system" if final_cache else False, provider_pin=final_provider)
     try:
         text = (r.message.get("content") or "").strip().removeprefix("```json").removesuffix("```").strip()
-        claims = json.loads(text).get("claims") or []
-    except (json.JSONDecodeError, AttributeError):
+        claims = _unalias_claims(json.loads(text).get("claims") or [])
+    except (json.JSONDecodeError, AttributeError, TypeError):
         claims = []  # unparseable answer: nothing is shown
     known = grounding.known_ids_from(run.tool_outputs)
     run.claims, run.unsupported, run.stripped_ids = validate_claims(

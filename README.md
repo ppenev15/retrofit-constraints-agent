@@ -36,7 +36,9 @@ question ─► (local) address → UPRN ─► small model: extract ─► smal
   - Anthropic prompt caching in the small-model tool loop (system prompt + latest message). The final
     call is uncached by default. Area runs can pin one provider and cache its system prompt
     (`make bench`). See [Inference engineering](#inference-engineering).
-  - an optional spend cap per process (`RETROFIT_BUDGET_USD`, or `llm.set_budget`)
+  - an optional spend cap per process (`RETROFIT_BUDGET_USD`, or `llm.set_budget`). A billed response
+    without `usage.cost` is an error (`CostUnknown`) and stops every later call in the process. It is
+    never counted as $0.
   - parallel area runs
   - logging to `logs/llm_usage.jsonl`: tokens, cache-read and cache-write tokens, the OpenRouter generation id,
     and cost. Cost is OpenRouter's own per-request `usage.cost`, never a local price table.
@@ -45,7 +47,17 @@ question ─► (local) address → UPRN ─► small model: extract ─► smal
   OpenRouter's key counter (`GET /api/v1/key`) lags behind the per-request costs by a few minutes. Use
   the log, or `GET /api/v1/generation?id=…`, to reconcile.
 - Tool output sent to the model is trimmed to `result` + `facts` (ids included). Citation metadata stays
-  local, and no address or postcode is ever sent (`src/retrofit_agent/privacy.py`).
+  local, and no address or postcode is ever sent (`src/retrofit_agent/privacy.py`). EPC certificate
+  numbers are not sent either. On GOV.UK "Find an energy certificate", a certificate number gives the
+  address, so the model sees `EPC:local-<hash>` instead: an HMAC under a random key in
+  `data/epc_alias.key`. Code maps those ids back before validation and display.
+  `llm.check_outgoing` refuses any request that holds an EPC address, postcode or real certificate
+  number.
+- The tool loop checks every tool call against its JSON schema. Unknown tools or arguments, wrong types
+  and out-of-range values go back to the model as errors. A run makes at most 40 tool calls. One tool
+  output sent to the model is at most 8,000 characters, and all of them together at most 100,000.
+  Past a limit, the model gets an error instead of the output. LLM output is never executed. It is
+  never used to build SQL or URLs either: tool arguments are bound parameters.
 - `src/retrofit_agent/rules.py` holds short summaries of the planning rules (GPDO Parts 1 and 14, Article 4,
   listed building consent) and the heuristics used, each with a link. Answers cite them as `RULE:<id>`.
   They are not legal advice.
@@ -55,8 +67,8 @@ question ─► (local) address → UPRN ─► small model: extract ─► smal
 
 ```bash
 cp .env.example .env              # EPC_BEARER_TOKEN, OPENROUTER_API_KEY
-make up                           # PostGIS container retrofit-db on 127.0.0.1:5433
-make data                         # download → extract → fetch constraints + EPC → load
+make up                           # PostGIS container retrofit-db on 127.0.0.1:5433 (base image pinned by digest)
+make data                         # download → extract → fetch constraints + EPC → load (+ db-roles)
 make test                         # unit + tool tests (no LLM)
 make tools                        # every tool on 3 example homes (no LLM)
 make demo | make eval | make bench   # LLM; RETROFIT_BUDGET_USD caps spend
@@ -125,6 +137,17 @@ step). It serves on 127.0.0.1 only, and there is no host option.
 - **Guards**: Ask is refused without `BUDGET` (per-process cap, at most $3), runs one at a time, and is
   limited to one answer per 20 s and 15 an hour. POSTs need a same-origin header, and the Host header
   must be `127.0.0.1` or `localhost`, which blocks DNS rebinding.
+  - `/api/*` and `/tiles/*` refuse cross-site requests (`Sec-Fetch-Site`). The OS tile proxy serves
+    only the page's own requests, so another web page cannot spend the OS key. It passes on PNG and
+    JPEG only.
+  - Every response carries a Content-Security-Policy: scripts come only from this server and the
+    pinned MapLibre build, with no inline code or styles, and `frame-ancestors 'none'`. It also
+    carries `X-Frame-Options: DENY`, `nosniff` and `Referrer-Policy: no-referrer`.
+  - Errors reach the browser as short generic messages. The details go to the server log.
+- **Database roles**: the app, the tools, the tests and the report scripts connect as `retrofit_ro`.
+  It is not a superuser, has SELECT on schema `src` only, and uses read-only transactions. Only
+  `make load` uses the owner role, and it recreates `retrofit_ro` and its grants on every load.
+  `make db-roles` runs just that step.
 - **Addresses** are hidden by default: labels are `UPRN n` and every response is pseudonymized.
   `make web SHOW_ADDRESSES=1` shows them, for private local use only. In the default mode, screenshots
   of the map pair locations with real EPC-derived verdicts, so they are not public. Use the public demo
@@ -284,7 +307,14 @@ is down, the run fails instead of rerouting.
 ## Public material: UPRNs or aggregates only
 
 EPC addresses (and postcodes) are restricted address data and personal data. Committed files,
-examples, screenshots and write-ups must never pair an address with EPC data or a verdict:
+examples, screenshots and write-ups must never pair an address with EPC data or a verdict.
+
+**UPRNs are public location identifiers, not pseudonyms.** OS Open UPRN publishes the coordinates of
+every UPRN, so a UPRN leads to one building on any map. This project accepts UPRNs in public material
+for open-data facts (constraint ids, streets). **Public screenshots, videos and examples of EPC
+values or verdicts use the public demo mode only** (`make web DEMO=1`, synthetic EPC data). The same
+goes for EPC certificate numbers: they are never published, and they are never sent to the LLM (see
+Architecture).
 
 - `make tools` / `make demo` print `<UPRN n>` in place of addresses (`--show-addresses` is for local use only).
 - `tests/test_no_epc_addresses.py` fails if any tracked or staged file contains a house number + street

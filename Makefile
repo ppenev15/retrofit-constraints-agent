@@ -1,6 +1,6 @@
 # Container: retrofit-db on 127.0.0.1:5433 (never planning-db / 5432).
 PY := uv run python
-.PHONY: up down proj-grid bench-panel boundary-report download extract fetch load data test tools demo eval eval-labels eval-import bench aggregates listed-report web
+.PHONY: up down db-roles proj-grid bench-panel boundary-report download extract fetch load data test tools demo eval eval-labels eval-import bench aggregates listed-report web
 
 up:          ## build (adds the OSTN15 grid) and start PostGIS (needs docker group or sudo)
 	docker compose up -d --build --wait
@@ -28,8 +28,11 @@ fetch:       ## constraint layers + EPC certificates (EPC needs EPC_BEARER_TOKEN
 	$(PY) scripts/fetch_flood_display.py
 	$(PY) scripts/fetch_epc.py
 
-load:        ## (re)build schema src and load everything into PostGIS
+load:        ## (re)build schema src and load everything into PostGIS (as the owner role), then db-roles
 	$(PY) scripts/load.py
+
+db-roles:    ## (re)create the app's read-only DB role and its grants (load does this too)
+	$(PY) scripts/load.py --roles-only
 
 data: download extract fetch load
 

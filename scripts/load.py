@@ -1,15 +1,22 @@
-"""Load data/extract/* and data/epc/certs/* into PostGIS (EPSG:27700). Idempotent: rebuilds schema `src`."""
+"""Load data/extract/* and data/epc/certs/* into PostGIS (EPSG:27700). Idempotent: rebuilds schema `src`.
+
+Runs as the owner role (ADMIN_DATABASE_URL). After loading it (re)creates the read-only role the app
+uses (DATABASE_URL) and grants it SELECT on schema src. `--roles-only` (make db-roles) does just that.
+"""
 from __future__ import annotations
 
 import csv
 import datetime as dt
 import glob
 import json
+import sys
 
 import psycopg
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict
 
 from retrofit_agent.listed_match import house_number, matches, parse_entry_addresses
-from retrofit_agent.config import DATABASE_URL, EPC_DIR, EXTRACT, ROOT, study_street_of
+from retrofit_agent.config import ADMIN_DATABASE_URL, DATABASE_URL, EPC_DIR, EXTRACT, ROOT, study_street_of
 
 OGL = "Open Government Licence v3.0"
 G4326 = "ST_Multi(ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326), 27700))"
@@ -185,8 +192,31 @@ def load(cur: psycopg.Cursor) -> dict[str, int]:
     return n
 
 
+def ensure_read_only_role(cur: psycopg.Cursor) -> str:
+    """Create or update the app's role from DATABASE_URL: LOGIN, no superuser/createdb/createrole,
+    read-only transactions by default, USAGE on schema src and SELECT on every table, view and
+    materialised view in it. Grants are re-applied because `load` drops and recreates schema src."""
+    info = conninfo_to_dict(DATABASE_URL)
+    role, password, db = info.get("user"), info.get("password"), info.get("dbname")
+    admin = conninfo_to_dict(ADMIN_DATABASE_URL).get("user")
+    if not role or role == admin:
+        raise SystemExit("DATABASE_URL must name a separate read-only role (not the loader's role)")
+    r, d = sql.Identifier(role), sql.Identifier(db)
+    cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,))
+    verb = "ALTER" if cur.fetchone() else "CREATE"
+    cur.execute(sql.SQL(verb + " ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION "
+                        "NOBYPASSRLS PASSWORD {}").format(r, sql.Literal(password)))
+    cur.execute(sql.SQL("ALTER ROLE {} SET default_transaction_read_only = on").format(r))
+    cur.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(d, r))
+    cur.execute(sql.SQL("GRANT USAGE ON SCHEMA src TO {}").format(r))
+    cur.execute(sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA src TO {}").format(r))
+    return role
+
+
 if __name__ == "__main__":
-    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
-        print(load(cur))
-        cur.execute("SELECT count(*), count(building_id) FROM src.home")
-        print("homes (with building footprint):", cur.fetchone())
+    with psycopg.connect(ADMIN_DATABASE_URL) as conn, conn.cursor() as cur:
+        if "--roles-only" not in sys.argv:
+            print(load(cur))
+            cur.execute("SELECT count(*), count(building_id) FROM src.home")
+            print("homes (with building footprint):", cur.fetchone())
+        print("read-only role:", ensure_read_only_role(cur))
