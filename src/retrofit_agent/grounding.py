@@ -74,6 +74,11 @@ def near_boundary_ids_by_home(tool_outputs: list[dict]) -> dict[str, set[str]]:
     the same zone id a boundary case for its neighbours."""
     by_home: dict[str, set[str]] = {}
     for o in tool_outputs:
+        res = o.get("result")
+        if isinstance(res, dict) and isinstance(res.get("on_boundary"), list):   # homes_with_constraint
+            for e in res["on_boundary"]:
+                by_home.setdefault(str(e["uprn"]), set()).update(e["check_ids"])
+            continue
         uprns = [c.split(":", 1)[1] for c in o.get("citations", {}) if c.startswith("UPRN:")]
         if len(uprns) == 1:
             by_home.setdefault(uprns[0], set()).update(_near_ids_of(o))
@@ -85,6 +90,8 @@ def _near_ids_of(o: dict) -> set[str]:
     res = o.get("result")
     if not isinstance(res, dict):
         return ids
+    for e in res.get("on_boundary") or []:   # homes_with_constraint: one entry per home on an edge
+        ids.update(e["check_ids"])
     for v in res.values():
         if isinstance(v, dict) and v.get("near_boundary"):   # beside any status
             ids.update(r["id"] for r in v["near_boundary"])

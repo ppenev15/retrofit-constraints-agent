@@ -18,7 +18,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from retrofit_agent import pvgis, synthetic
+from retrofit_agent import grounding, pvgis, synthetic
+from retrofit_agent.config import STUDY_STREETS
 from retrofit_agent.config import NEAR_BOUNDARY_M
 from retrofit_agent.db import connect as _conn
 from retrofit_agent.rules import rule_citation
@@ -123,9 +124,12 @@ def search_homes(street: str | None = None, query: str | None = None, limit: int
     if query:
         sql += " AND address ILIKE %s"
         args.append(f"%{query.strip()}%")
+    count_sql, count_args = f"SELECT count(*) AS n FROM ({sql}) q", list(args)
     sql += order
     args.append(limit)
     with _conn() as c, c.cursor() as cur:
+        cur.execute(count_sql, count_args)
+        total = cur.fetchone()["n"]
         cur.execute(sql, args)
         rows = cur.fetchall()
     homes = []
@@ -136,7 +140,11 @@ def search_homes(street: str | None = None, query: str | None = None, limit: int
         else:
             e = ev.cite(f"EPC:{r['certificate_number']}", {"source": "MHCLG EPC register"})
         homes.append({"uprn": r["uprn"], "address": r["address"], "postcode": r["postcode"], "cite": [u, e]})
-    return ev.out({"count": len(homes), "homes": homes})
+    out = {"count": len(homes), "total": total, "truncated": total > len(homes), "homes": homes}
+    if out["truncated"]:
+        out["note"] = (f"Showing {len(homes)} of {total} homes. For homes on a street with a given "
+                       "constraint, use homes_with_constraint, which covers every home on the street.")
+    return ev.out(out)
 
 
 def get_home_profile(uprn: int) -> dict:
@@ -368,6 +376,76 @@ def get_planning_constraints(uprn: int) -> dict:
             ev.fact("Not in Environment Agency Flood Zone 2 or 3 in the dataset checked", *zone_cites, u)
         out["flood_zone"] = fz
     return ev.out(out)
+
+
+CONSTRAINT_KINDS = ("listed_building", "flood_zone", "conservation_area", "article_4")
+_KIND_LABEL = {"listed_building": "listed building", "flood_zone": "flood zone",
+               "conservation_area": "conservation area", "article_4": "Article 4 direction"}
+
+
+def homes_with_constraint(street: str, constraint: str) -> dict:
+    """Every home on a study street where a constraint applies, with no result cap.
+
+    Each home's status is exactly what get_planning_constraints gives for it, so the same rules hold:
+    status from the UPRN point and listed matches as precomputed. A home whose point is within
+    NEAR_BOUNDARY_M of an edge is listed under `on_boundary`, with its own check note and `check_ids`,
+    whether or not the constraint applies at its point (RULE:NEAR-BOUNDARY). It is never stated
+    as a clean in/out. Homes where it does not apply are counted, citing the dataset checked.
+    Each UPRN appears once (`applies[].uprns`, or "all" for the whole street), so the output stays under
+    the agent's tool-output cap on every study street.
+    """
+    if constraint not in CONSTRAINT_KINDS:
+        raise ValueError(f"constraint must be one of {', '.join(CONSTRAINT_KINDS)}")
+    with _conn() as c, c.cursor() as cur:
+        cur.execute("SELECT uprn FROM src.home WHERE street = upper(%s) ORDER BY uprn", (street.strip(),))
+        uprns = [r["uprn"] for r in cur.fetchall()]
+    if not uprns:
+        raise ValueError(f"no homes on {street!r} in the study area; study streets: "
+                         + ", ".join(s.title() for s in STUDY_STREETS))
+    ev = Evidence()
+    label = _KIND_LABEL[constraint]
+    applies: dict[str, dict] = {}
+    on_boundary, none_found, checked = [], [], set()
+    for u in uprns:
+        k = get_planning_constraints(u)
+        v = k["result"][constraint]
+        uid = f"UPRN:{u}"
+        if v["status"] == "applies":
+            for r in v["records"]:
+                rec = applies.setdefault(r["id"], {"id": r["id"], "name": r.get("name") or r.get("zone"),
+                                                   "uprns": []})
+                if u not in rec["uprns"]:
+                    rec["uprns"].append(u)
+                ev.cite(r["id"], k["citations"][r["id"]])
+        else:
+            none_found.append(u)
+            if v.get("checked"):
+                checked.add(ev.cite(v["checked"], k["citations"][v["checked"]]))
+        ev.cite(uid, {"source": "OS Open UPRN"})
+        if near_ids := grounding.near_boundary_ids([{"result": {constraint: v}}]):
+            on_boundary.append({"uprn": u, "status": v["status"], "check_ids": sorted(near_ids)})
+            for cid in near_ids:
+                ev.cite(cid, k["citations"][cid])
+            for f in k["facts"]:   # the home's own check note, as get_planning_constraints words it
+                if "on the boundary" in f["claim"] and set(f["cite"]) & near_ids:
+                    for cid in f["cite"]:
+                        ev.cite(cid, k["citations"][cid])
+                    ev.fact(f"UPRN {u}: {f['claim']}", *f["cite"])
+    street_name = street.strip().title()
+    for rec in applies.values():
+        n = len(rec["uprns"])
+        if n == len(uprns):   # the whole street: no list (keeps the output under the size cap)
+            rec["uprns"] = "all"
+        rec["count"] = n
+        ev.fact(f"{label.capitalize()} {rec['name']} applies at the point of "
+                + (f"all {n} homes on {street_name}" if n == len(uprns) else
+                   f"{n} of the {len(uprns)} homes on {street_name} (UPRNs in `applies`)"), rec["id"])
+    if none_found:
+        ev.fact(f"No {label} found at the point of the other {len(none_found)} homes on {street_name} in the "
+                "dataset checked", *(sorted(checked) or [f"UPRN:{none_found[0]}"]))
+    return ev.out({"street": street.strip().upper(), "constraint": constraint, "homes_on_street": len(uprns),
+                   "applies": list(applies.values()), "on_boundary": on_boundary,
+                   "not_found_count": len(none_found)})
 
 
 # --------------------------------------------------------------------------- assessments
@@ -622,6 +700,7 @@ def assess_wall_insulation(uprn: int) -> dict:
 
 TOOLS = {
     "search_homes": search_homes,
+    "homes_with_constraint": homes_with_constraint,
     "get_home_profile": get_home_profile,
     "get_planning_constraints": get_planning_constraints,
     "assess_heat_pump": assess_heat_pump,
@@ -635,11 +714,21 @@ _UPRN = {"type": "object", "properties": {"uprn": {"type": "integer", "descripti
 TOOL_SCHEMAS = [
     {"type": "function", "function": {
         "name": "search_homes",
-        "description": "List homes in the study area (Jericho and Osney Town, Oxford) on a street. Returns UPRNs only (no addresses).",
+        "description": "List homes in the study area (Jericho and Osney Town, Oxford) on a street. Returns UPRNs "
+                       "only (no addresses), at most `limit`; `truncated` says when there are more.",
         "parameters": {"type": "object", "properties": {
             "street": {"type": "string", "description": "Street name, e.g. 'Cardigan Street'"},
             "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 50}},
             "required": ["street"], "additionalProperties": False}}},
+    {"type": "function", "function": {
+        "name": "homes_with_constraint",
+        "description": "Every home on a study street where a constraint applies (listed building, flood zone, "
+                       "conservation area or Article 4), with record ids, plus homes on its boundary. Covers "
+                       "the whole street (no result cap). Use it for street questions about a constraint.",
+        "parameters": {"type": "object", "properties": {
+            "street": {"type": "string", "description": "Street name, e.g. 'Walton Street'"},
+            "constraint": {"type": "string", "enum": list(CONSTRAINT_KINDS)}},
+            "required": ["street", "constraint"], "additionalProperties": False}}},
     {"type": "function", "function": {
         "name": "get_home_profile", "description": "EPC and building facts for one home.",
         "parameters": _UPRN}},

@@ -45,7 +45,8 @@ eval labels.
 
 - `src/retrofit_agent/`
   - `config.py`: paths, bbox, `STUDY_STREETS`, `study_street_of()`
-  - `tools.py`: tools over PostGIS + PVGIS; every fact carries cite ids
+  - `tools.py`: tools over PostGIS + PVGIS; every fact carries cite ids. `homes_with_constraint` answers
+    street questions with no cap.
   - `rules.py`: `RULE:` ids
   - `grounding.py`: sentence checker, `missing_constraint_kinds`
   - `agent.py`: extract → Haiku tool loop → Sonnet structured claims → validate/render, plus a fixed caveat
@@ -87,7 +88,7 @@ eval labels.
   for the numbers.
 - Demo: about $0.040 for the 3 example homes, 22 claims kept and 0 dropped.
 - Spend so far (log sums): about $0.157 + $0.043 + $0.044 + $0.293 (bench) + $0.040 + $0.014 (web live
-  test) + $0.011 (synthetic live test) + $0.618 + $0.538 (evals 2026-12-05), roughly $1.76 of $3.
+  test) + $0.011 (synthetic live test) + $0.618 + $0.538 + $0.012 (evals 2026-12-05), roughly $1.77 of $3.
 - Web map: added 2026-12-03 (FastAPI + MapLibre 5.24.1 from unpkg with SRI). Fixes on 2026-12-03:
   - Transform is OSTN15 (grid in the image).
   - Public demo mode with synthetic EPC.
@@ -117,9 +118,10 @@ eval labels.
   - Empty answers fail.
   - Street answers are one "homes" claim per home, checked against that home's own boundary ids.
   - "refusal"/"clarification" claims need no ids but may state no constraint.
-  Runs: before $0.62, after $0.54. The after run scored 22/32 strict and 31/32 relevant-only. The only
-  relevant-only failure is q029: `search_homes` caps at 50 of Walton Street's 176 homes. README
-  "Evaluation" has the per-type table. `scripts/eval.py --rescore <results files>` rescores saved runs
+  Runs: before $0.62, after $0.54. q029 was re-run 2026-12-05 ($0.0115) with the new street tool
+  `homes_with_constraint` (every home on a street with a given constraint, no cap; `search_homes` now
+  reports `truncated`). Now 23/32 strict and 32/32 relevant-only; the strict misses are only the HMO
+  A4 in measure answers. README "Evaluation" has the per-type table. `scripts/eval.py --rescore <results files>` rescores saved runs
   with no LLM.
 - Listed matcher 3 (2026-12-05): `outline_uprn`, from the UPRNs in Oxford City Council's
   `listed-building-outline` (planning.data.gov.uk, OGL). It finds the same 11 homes, with no additions.
@@ -143,9 +145,7 @@ eval labels.
 
 ## Next steps
 
-1. Owner decides whether street questions get a street-level filter (e.g. listed homes on a street) so
-   q029 can see all 176 Walton Street homes. Re-running the eval costs about $0.55–0.62.
-2. `make eval-labels` with `FORCE=1` only if asked, since it overwrites the owner's CSV.
+1. `make eval-labels` with `FORCE=1` only if asked, since it overwrites the owner's CSV.
 4. Open items:
    - Verify the EA flood-map and PVGIS licences by hand (DATA_LICENCES.md marks them as not verified).
    - Decide whether area runs should use mode B by default.

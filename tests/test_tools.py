@@ -256,3 +256,50 @@ def test_near_boundary_ids_per_home_on_a_street():
     assert len(by_home) == len(outs) == 26
     near_homes = [u for u, ids in by_home.items() if ids]
     assert 0 < len(near_homes) < 26 and pooled == set().union(*by_home.values())
+
+
+def test_homes_with_constraint_covers_the_whole_street():
+    """Street questions never depend on search_homes' 50-result cap."""
+    from retrofit_agent import privacy
+    from retrofit_agent.agent import MAX_TOOL_OUTPUT_CHARS
+    from retrofit_agent.config import STUDY_STREETS
+    with psycopg.connect(DATABASE_URL) as c:
+        listed = sorted(r[0] for r in c.execute(
+            "SELECT DISTINCT m.uprn FROM src.listed_home_match m JOIN src.home h USING (uprn) "
+            "WHERE h.street = 'WALTON STREET'"))
+    out = tools.homes_with_constraint("Walton Street", "listed_building")
+    got = sorted(u for r in out["result"]["applies"] for u in r["uprns"])
+    assert got == listed and len(got) == 11 and out["result"]["homes_on_street"] == 176
+    assert {r["id"] for r in out["result"]["applies"]} == {"NHLE:1047101", "NHLE:1392942"}
+    for street in STUDY_STREETS:
+        for kind in tools.CONSTRAINT_KINDS:
+            o = tools.homes_with_constraint(street, kind)
+            assert len(privacy.for_llm(o)) < MAX_TOOL_OUTPUT_CHARS, (street, kind)
+            assert_well_cited(o)
+
+
+def test_homes_with_constraint_matches_each_home_and_its_boundary_notes():
+    from retrofit_agent import grounding
+    out = tools.homes_with_constraint("East Street", "flood_zone")
+    per_home = [tools.get_planning_constraints(h["uprn"])
+                for h in tools.search_homes(street="East Street")["result"]["homes"]]
+    every = {h["uprn"] for h in tools.search_homes(street="East Street")["result"]["homes"]}
+    applies = {u for r in out["result"]["applies"] for u in (every if r["uprns"] == "all" else r["uprns"])}
+    assert applies == every and out["result"]["not_found_count"] == 0   # all 26 in Flood Zone 3 records
+    expected_near = {u: ids for u, ids in grounding.near_boundary_ids_by_home(per_home).items() if ids}
+    assert expected_near and \
+        {str(e["uprn"]): set(e["check_ids"]) for e in out["result"]["on_boundary"]} == expected_near
+    assert grounding.near_boundary_ids_by_home([out]) == expected_near
+    notes = [f["claim"] for f in out["facts"] if "on the boundary" in f["claim"]]
+    assert len(notes) == len(expected_near) and all(n.startswith("UPRN ") for n in notes)
+    with pytest.raises(ValueError):
+        tools.homes_with_constraint("Hythe Bridge Street", "flood_zone")
+    with pytest.raises(ValueError):
+        tools.homes_with_constraint("East Street", "tree_preservation_order")
+
+
+def test_search_homes_says_when_it_is_truncated():
+    out = tools.search_homes(street="Walton Street")["result"]
+    assert out["count"] == 50 and out["total"] == 176 and out["truncated"] and "homes_with_constraint" in out["note"]
+    out = tools.search_homes(street="East Street")["result"]
+    assert out["count"] == out["total"] == 26 and not out["truncated"] and "note" not in out

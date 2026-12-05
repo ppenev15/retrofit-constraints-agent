@@ -290,14 +290,23 @@ scoring and all 32 labels. "After" is the second run ($0.54).
 | refusal/no_address | 0/1 / 0/1 | 1/1 / 1/1 | - | - |
 | refusal/unknown_constraint | 1/1 / 1/1 | 1/1 / 1/1 | - | - |
 | street/flood | 0/1 / 0/1 | 1/1 / 1/1 | - | - |
-| street/listed | 0/1 / 0/1 | 0/1 / 0/1 | - | - |
-| **all** | **21/32 / 28/32** | **22/32 / 31/32** | **0.911 / 1.000** (before 0.929 / 1.000) | **11/11** |
+| street/listed | 0/1 / 0/1 | 1/1 / 1/1 | - | - |
+| **all** | **21/32 / 28/32** | **23/32 / 32/32** | **0.911 / 1.000** (before 0.929 / 1.000) | **11/11** |
 
 After the changes, all 32 answers pass the grounding check and none is empty.
 - **Strict misses**: every measure answer that misses leaves out the HMO direction. That accounts for
   all of the strict/relevant gap.
-- **street/listed** (q029) names 7 of the 11 listed homes. `search_homes` returns at most 50 homes,
-  and Walton Street has 176, so the loop never checks the other four (NHLE 1392942, 96-101).
+- **street/listed** (q029) used to name only 7 of the 11 listed homes. `search_homes` returns at most 50
+  homes, and Walton Street has 176. Street questions now use `homes_with_constraint` (below). q029 was
+  re-run alone with it ($0.01) and passes, naming 11/11 homes, each citing its NHLE id. The other
+  31 rows are from the run above.
+
+Street tools:
+- `homes_with_constraint(street, constraint)` covers every home on a study street, with no cap. The
+  constraint is listed building, flood zone, conservation area or Article 4.
+- It takes each home's status from `get_planning_constraints`, so the point and near-boundary rules
+  are the same as for single homes. Homes on an edge are listed with their own check note and ids.
+- `search_homes` reports `total` and `truncated` when the street has more homes than its limit.
 
 ## Inference engineering
 

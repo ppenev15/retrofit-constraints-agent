@@ -51,7 +51,10 @@ LOOP_SYSTEM = SCOPE + """
 Your job is only to gather evidence with the tools; another step writes the answer.
 - For a question about one home: call get_planning_constraints and the assess_* tool for each measure
   asked about (all three if none is named); call get_home_profile if building or energy facts are asked.
-- For a street question: call search_homes, then the tools needed for the homes listed.
+- For a street question about a constraint (which homes are listed / in a flood zone / in a
+  conservation area / under Article 4): call homes_with_constraint once; it covers every home on the
+  street. Do not call search_homes and per-home tools for this.
+- For other street questions: call search_homes, then the tools needed for the homes listed.
 - Call independent tools in parallel. When you have the evidence (or the home is not found, or the
   question is out of scope), reply with the single word DONE."""
 
@@ -76,7 +79,8 @@ copied exactly (e.g. CA:44015795, EPC:local-0123456789abcdef, RULE:LBC, DS:flood
 - Street questions: write one claim per home in section "homes", only for the homes that answer the
   question (e.g. the listed ones). Each claim is about that one home: start the text with "UPRN <n>" and
   cite its record ids. A home with "near_boundary" entries keeps its "on the boundary - check" note,
-  with the distance, in its own claim. Code renders the list.
+  with the distance, in its own claim. Code renders the list. If search_homes returned
+  "truncated": true, add a claim saying only part of the street was checked.
 - If the question is out of scope (e.g. outside the study area, or about data the tools do not have),
   write one claim in section "refusal" saying so. If the home cannot be identified, write one claim
   in section "clarification" asking which home. These two sections may have "ids": [] and must not
@@ -174,6 +178,8 @@ def parse_tool_args(name: str, raw) -> dict:
         elif spec["type"] == "string":
             if not isinstance(v, str) or not v.strip() or len(v) > MAX_STRING_ARG:
                 raise ToolArgError(f"{k} must be a non-empty string of at most {MAX_STRING_ARG} characters")
+            if "enum" in spec and v not in spec["enum"]:
+                raise ToolArgError(f"{k} must be one of {spec['enum']}")
     return args
 
 

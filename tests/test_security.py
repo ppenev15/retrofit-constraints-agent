@@ -153,6 +153,8 @@ def test_zero_cost_is_fine(isolated_llm):
     ("search_homes", '{"street": "Walton Street", "limit": 500}', "between 1 and 50"),
     ("search_homes", '{"street": ""}', "non-empty string"),
     ("search_homes", json.dumps({"street": "x" * 101}), "at most 100"),
+    ("homes_with_constraint", '{"street": "Walton Street"}', "missing"),
+    ("homes_with_constraint", '{"street": "Walton Street", "constraint": "tpo"}', "must be one of"),
 ])
 def test_tool_arguments_checked_against_schema(name, raw, msg):
     with pytest.raises(agent.ToolArgError) as e:
@@ -163,6 +165,7 @@ def test_tool_arguments_checked_against_schema(name, raw, msg):
 def test_valid_tool_arguments_pass():
     assert agent.parse_tool_args("get_home_profile", '{"uprn": 100120810558}') == {"uprn": 100120810558}
     assert agent.parse_tool_args("search_homes", {"street": "Walton Street", "limit": 50})["limit"] == 50
+    assert agent.parse_tool_args("homes_with_constraint", {"street": "Walton Street", "constraint": "flood_zone"})
     with pytest.raises(agent.ToolArgError):
         agent.parse_tool_args("search_homes", None)     # no arguments: street is required
 
