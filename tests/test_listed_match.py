@@ -1,4 +1,5 @@
-from retrofit_agent.listed_match import house_number, matches, parse_entry_addresses, parse_entry_numbers
+from retrofit_agent.listed_match import (house_number, matches, parse_entry_addresses, parse_entry_numbers,
+                                        parse_uprns)
 
 
 def test_range():
@@ -39,3 +40,10 @@ def test_study_street_excludes_longer_street_names():
     assert study_street_of("Flat 2, Sample Court, Bridge Street") == "BRIDGE STREET"
     assert study_street_of("900-902, Walton Street") == "WALTON STREET"
     assert study_street_of("Great Clarendon Street") == "GREAT CLARENDON STREET"
+
+
+def test_outline_uprn_field():
+    # Oxford City Council listed-building-outline values: leading zero, invisible LRM mark, empty
+    assert parse_uprns("010013990540") == [10013990540]
+    assert parse_uprns("\u200e200004678202") == [200004678202]
+    assert parse_uprns("") == [] and parse_uprns(None) == []

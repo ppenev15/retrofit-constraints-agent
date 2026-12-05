@@ -205,10 +205,23 @@ LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
     '+step +proj=unitconvert +xy_in=rad +xy_out=deg', 4326)
 $$;
 
--- Which homes each NHLE entry covers, and how we know (filled by scripts/load.py).
+-- Oxford City Council listed-building outlines (planning.data.gov.uk listed-building-outline, OGL v3):
+-- one building outline per row, with the NHLE entry it belongs to and the UPRN the council gives it.
+-- Names/descriptions (addresses) are not stored.
+CREATE TABLE src.listed_building_outline (
+  entity      bigint PRIMARY KEY,   -- planning.data.gov.uk entity
+  list_entry  bigint NOT NULL,      -- NHLE list entry (may be outside src.listed_building)
+  uprn        bigint,
+  geom        geometry(MultiPolygon, 27700)
+);
+CREATE INDEX ON src.listed_building_outline (uprn);
+
+-- Which homes each NHLE entry covers, and how we know (filled by scripts/load.py, in this order;
+-- a home already matched to an entry keeps its first method).
 --   point_in_polygon : UPRN within 1 m of a mapped NHLE polygon (> 10 m2; most NHLE polygons are ~3 m2 markers)
 --   address_range    : NHLE entry name gives house numbers on the home's street (e.g. '96-101, WALTON STREET')
 --                      and the home is within 80 m of the NHLE point
+--   outline_uprn     : the home's UPRN is the UPRN of an Oxford City Council listed-building outline
 CREATE TABLE src.listed_home_match (
   uprn       bigint NOT NULL,
   list_entry bigint NOT NULL REFERENCES src.listed_building,

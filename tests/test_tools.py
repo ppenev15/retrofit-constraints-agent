@@ -216,3 +216,33 @@ def test_near_boundary_ids_feed_the_claim_check():
     near = grounding.near_boundary_ids(outs)
     assert {"CA:44015792", "A4:7010009961"} <= near
     assert HMO_A4 not in near   # a clear hit of the same kind is not part of the boundary check
+
+
+OSNEY_A4 = 100120809183          # East Street, Osney Town A4 (removes 1A/1C/1D/1H/2C, not 14G)
+
+
+def test_outline_uprn_matcher_agrees_with_the_name_matchers():
+    """Oxford City Council's listed-building outlines give each listed building a UPRN. Every home they
+    match is also matched by the NHLE polygon / entry-name matchers, and vice versa (make listed-report)."""
+    with psycopg.connect(DATABASE_URL) as c:
+        by_outline = set(c.execute("SELECT o.list_entry, h.uprn FROM src.listed_building_outline o "
+                                   "JOIN src.home h USING (uprn)").fetchall())
+        matched = set(c.execute("SELECT list_entry, uprn FROM src.listed_home_match").fetchall())
+        n_outlines = c.execute("SELECT count(*) FROM src.listed_building_outline").fetchone()[0]
+    assert n_outlines > 200 and len(matched) == 11
+    assert by_outline == matched
+
+
+def test_solar_in_conservation_area_names_the_highway_wall_condition():
+    facts = [f["claim"] for f in tools.assess_solar_pv(JERICHO)["facts"]]
+    ca = [f for f in facts if f.startswith("Conservation area")]
+    assert ca and "Part 14 Class A" in ca[0] and "wall fronting a highway" in ca[0]
+    assert not any("visib" in f for f in facts)
+
+
+def test_heat_pump_names_article_4_directions_without_their_other_rights():
+    out = tools.assess_heat_pump(OSNEY_A4)
+    assert out["result"]["suitability"] == "possible"
+    a4 = [f for f in out["facts"] if any(c.startswith("A4:") for c in f["cite"])]
+    assert a4 and all("Part 14 Class G" in f["claim"] for f in a4)
+    assert not [c for f in out["facts"] for c in f["cite"] if c.startswith("PDR:") and c != "PDR:14G"]

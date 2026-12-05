@@ -15,6 +15,7 @@ fetch. Confirm those by hand before publishing.
 | OS Open UPRN (Oct 2026 release) | home locations | OGL v3.0 (OS OpenData) | Verified (licence.txt in download) |
 | planning.data.gov.uk `conservation-area` | conservation area status | OGL v3.0 | Verified (dataset page) |
 | planning.data.gov.uk `article-4-direction-area` + `permitted-development-right` | Article 4 areas and rights removed | OGL v3.0 | Verified (dataset page) |
+| planning.data.gov.uk `listed-building-outline` (Oxford City Council outlines with UPRNs; only entity, NHLE entry, UPRN and outline are loaded) | listed building matcher (outline UPRN) | OGL v3.0, Crown copyright attribution | Verified (dataset API: `licence: ogl3`, `attribution: crown-copyright`, 2026-12-05) |
 | Historic England NHLE (listed building points/polygons, ArcGIS service) | listed building status | OGL (service metadata) | Verified (service copyrightText); terms page returned HTTP 403 |
 | Environment Agency Flood Map for Planning, wider extract (study bbox + 2.5 km, `flood_zone_wide`) | web map display only (the tools do not read it) | as the row below | as the row below |
 | Environment Agency Flood Map for Planning (Rivers and Sea), Flood Zones 2 and 3 | flood zone | Free reuse per WFS access constraints; dataset licence page not readable | **Not verified** (expected OGL v3.0) |

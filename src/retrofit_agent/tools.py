@@ -449,6 +449,14 @@ def assess_heat_pump(uprn: int) -> dict:
             verdict = "constrained"
             _near_fact(ev, k, a4n, "an Article 4 direction that removes PD rights for air source heat pumps",
                        "ART4")
+        # Only Part 14 Class G matters for a heat pump: say so for every other direction at the point,
+        # citing the direction only (never its other rights), so answers don't list them (owner, 2026-12-05).
+        near_a4 = set(_near(k, "article_4"))
+        for r in k["result"].get("article_4", {}).get("records", []):
+            if r["relevant_to_retrofit"] and r["id"] not in near_a4 and \
+                    "14G" not in {x["code"] for x in r["rights_removed"]}:
+                ev.fact(f"{r['name']} does not remove permitted development rights for air source heat pumps "
+                        "(Part 14 Class G), so it does not constrain a heat pump", r["id"], ev.rule("ART4-SCOPE"))
     if ca := _ids(k, "conservation_area"):
         ev.fact("Conservation area: heat pump PD conditions are tighter (e.g. siting relative to a highway); "
                 "confirm with Oxford City Council", *ca, ev.rule("GPDO-P14"))
@@ -515,10 +523,11 @@ def assess_solar_pv(uprn: int) -> dict:
         verdict = "constrained"
         ev.fact("Listed building: panels need listed building consent", *lb, ev.rule("LBC"))
     if ca := _ids(k, "conservation_area"):
-        ev.fact("Conservation area: PD for solar excludes walls fronting a highway and visibility matters; "
-                "confirm with Oxford City Council", *ca, ev.rule("GPDO-P14"))
+        ev.fact("Conservation area: permitted development for solar (Part 14 Class A) excludes panels on a "
+                "wall fronting a highway; confirm with Oxford City Council", *ca, ev.rule("GPDO-P14"))
     elif can := _near(k, "conservation_area"):
-        _near_fact(ev, k, can, "a conservation area, where PD for solar is tighter", "GPDO-P14")
+        _near_fact(ev, k, can, "a conservation area, where permitted development for solar (Part 14 Class A) "
+                   "excludes panels on a wall fronting a highway", "GPDO-P14")
     if fzn := _near(k, "flood_zone"):
         _near_fact(ev, k, _ids(k, "flood_zone") + [i for i in fzn if i not in _ids(k, "flood_zone")],
                    "a flood zone; put inverter/battery above expected flood level", "FLOOD-KIT")

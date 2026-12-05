@@ -1,16 +1,19 @@
 """Download planning-constraint layers clipped to the study bbox.
 
-  planning.data.gov.uk : conservation-area, article-4-direction-area   (OGL v3)
+  planning.data.gov.uk : conservation-area, article-4-direction-area,
+                         listed-building-outline (Oxford City Council outlines with UPRNs)  (OGL v3)
   Historic England NHLE: listed building points + polygons             (OGL v3)
   Environment Agency   : Flood Map for Planning, Flood Zones 2 and 3   (OGL v3)
 
 Every feature keeps its publisher's record id - that id is what the agent cites.
 Outputs GeoJSON (EPSG:4326 as served) + data/extract/manifest.json with URLs and dates.
+`fetch_constraints.py listed_outline` (any job names) fetches only those layers and keeps the rest of the manifest.
 """
 from __future__ import annotations
 
 import datetime as dt
 import json
+import sys
 
 import httpx
 from pyproj import Transformer
@@ -92,26 +95,35 @@ def pd_rights(client: httpx.Client) -> list[dict]:
 def main() -> None:
     EXTRACT.mkdir(parents=True, exist_ok=True)
     today = dt.date.today().isoformat()
-    manifest = {}
+    path = EXTRACT / "manifest.json"
+    only = set(sys.argv[1:])
+    manifest = json.loads(path.read_text()) if only and path.exists() else {}
     jobs = {
         "conservation_area": (lambda c: planning_data(c, "conservation-area"), PLANNING_DATA + "?dataset=conservation-area"),
         "article4_area": (lambda c: planning_data(c, "article-4-direction-area"), PLANNING_DATA + "?dataset=article-4-direction-area"),
+        "listed_outline": (lambda c: planning_data(c, "listed-building-outline"),
+                           PLANNING_DATA + "?dataset=listed-building-outline"),
         "listed_point": (lambda c: nhle(c, 0), NHLE.format(layer=0)),
         "listed_polygon": (lambda c: nhle(c, 3), NHLE.format(layer=3)),
         "flood_zone": (ea_flood, EA_FZ),
     }
+    if unknown := only - set(jobs) - {"pd_rights"}:
+        sys.exit(f"unknown layers: {sorted(unknown)}")
     with httpx.Client(headers=UA, timeout=120, follow_redirects=True) as c:
         for name, (fn, url) in jobs.items():
+            if only and name not in only:
+                continue
             fc = fn(c)
             (EXTRACT / f"{name}.geojson").write_text(json.dumps(fc))
             manifest[name] = {"source_url": url, "retrieved": today, "features": len(fc["features"]),
                               "bbox_wgs84": [minlon, minlat, maxlon, maxlat]}
             print(name, len(fc["features"]))
-        codes = pd_rights(c)
-        (EXTRACT / "pd_rights.json").write_text(json.dumps(codes, indent=1))
-        manifest["pd_rights"] = {"source_url": "https://www.planning.data.gov.uk/dataset/permitted-development-right",
-                                 "retrieved": today, "features": len(codes)}
-    (EXTRACT / "manifest.json").write_text(json.dumps(manifest, indent=2))
+        if not only or "pd_rights" in only:
+            codes = pd_rights(c)
+            (EXTRACT / "pd_rights.json").write_text(json.dumps(codes, indent=1))
+            manifest["pd_rights"] = {"source_url": "https://www.planning.data.gov.uk/dataset/permitted-development-right",
+                                     "retrieved": today, "features": len(codes)}
+    path.write_text(json.dumps(manifest, indent=2))
 
 
 if __name__ == "__main__":

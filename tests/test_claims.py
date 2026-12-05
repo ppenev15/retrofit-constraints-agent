@@ -1,6 +1,6 @@
 """Structured claims: validation, rendering, and the second-line checker. No LLM."""
 from retrofit_agent import grounding, llm
-from retrofit_agent.agent import render, validate_claims
+from retrofit_agent.agent import heat_pump_only, render, validate_claims
 
 KNOWN = {"CA:1", "A4:2", "NHLE:3", "EPC:9", "RULE:LBC", "DS:flood-zone@2026-12-01", "UPRN:5"}
 
@@ -110,3 +110,36 @@ def test_near_boundary_record_must_be_stated_as_boundary():
     assert len(kept) == 3     # CA:1 is not near; the FZ:7 claim that says "boundary" is kept
     assert [u["text"] for u in unsup] == ["The home is in Flood Zone 2."]
     assert "RULE:NEAR-BOUNDARY" in unsup[0]["reason"]
+
+
+HP_KNOWN = KNOWN | {"PDR:1A", "PDR:14G", "RULE:ART4-SCOPE"}
+
+
+def test_heat_pump_answer_lists_no_article_4_right_but_14g():
+    claims = [
+        {"section": "constraints", "text": "The home is covered by an Article 4 direction.", "ids": ["A4:2"]},
+        {"section": "constraints", "text": "The Article 4 direction removes Class 1A alterations.",
+         "ids": ["A4:2", "PDR:1A"]},
+        {"section": "constraints", "text": "An Article 4 direction removes rights 1A and 1C.", "ids": ["A4:2"]},
+        {"section": "verdict", "text": "An Article 4 direction removes Class 14G, so a heat pump needs "
+                                       "planning permission.", "ids": ["A4:2", "PDR:14G"]},
+    ]
+    kept, unsup, _ = validate_claims(claims, HP_KNOWN, hp_only=True)
+    assert [k["ids"] for k in kept] == [["A4:2"], ["A4:2", "PDR:14G"]]
+    assert all("only Part 14 Class G" in u["reason"] for u in unsup) and len(unsup) == 2
+    # a broader question may list other rights, except in a sentence about heat pumps
+    hmo = {"section": "constraints", "ids": ["A4:2", "PDR:3L", "RULE:ART4-SCOPE"],
+           "text": "The HMO Article 4 direction removes Class 3L rights and does not control heat pumps."}
+    kept, unsup, _ = validate_claims(claims + [hmo,
+        {"section": "verdict", "text": "A heat pump is limited because Article 4 removes 1A.", "ids": ["A4:2"]}],
+        HP_KNOWN | {"PDR:3L"}, hp_only=False)
+    assert len(kept) == 5 and kept[-1]["text"].startswith("The HMO") and \
+        [u["text"][:12] for u in unsup] == ["A heat pump "]
+
+
+def test_heat_pump_only_from_intent_or_tools():
+    assert heat_pump_only({"measures": ["heat_pump"]}, [])
+    assert not heat_pump_only({"measures": ["heat_pump", "constraints"]}, [])
+    calls = [{"name": "get_planning_constraints"}, {"name": "assess_heat_pump"}]
+    assert heat_pump_only({}, calls) and heat_pump_only({"measures": ["bogus"]}, calls)
+    assert not heat_pump_only({}, calls + [{"name": "assess_solar_pv"}])

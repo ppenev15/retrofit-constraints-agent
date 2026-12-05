@@ -242,6 +242,46 @@ cited was `EPC:SYNTH-<uprn>`.
 One live answer through the API (`RETROFIT_WEB_LIVE=1 pytest tests/test_web.py -k live`, solar question,
 uncached) cost $0.0141: Haiku extract and loop $0.0005, Sonnet answer $0.0136.
 
+## Evaluation (`make eval`)
+
+32 questions in `eval/questions.jsonl`: constraint lookups, one measure each (heat pump, solar, wall
+insulation), two street questions and three refusals. Homes appear as UPRNs only. Eval labels were
+reviewed by the author with AI assistance, checked against official list entries. 31 are `checked`;
+q029 (listed homes on Walton Street) is still `unchecked` and is not scored. See LABELLING.md.
+
+A question counts as correct when every check that applies passes:
+- the grounding check
+- every expected constraint id cited
+- the tool verdict matching the label
+- for street questions, exactly the expected homes named, each citing the record asked for
+- for refusals, no constraint claim
+- for heat pumps, no Article 4 right listed other than Part 14 Class G
+
+Run of 2026-12-05 (Haiku 5.5 tools + Sonnet 5.5 answer, $0.62):
+
+| question type | correct | constraint id recall | verdict match |
+|---|---|---|---|
+| constraints/flat | 4/4 | 1.000 | - |
+| constraints/flood3 | 4/4 | 1.000 | - |
+| constraints/jericho_plain | 4/4 | 1.000 | - |
+| constraints/listed | 4/4 | 1.000 | - |
+| measure/heat_pump | 0/4 | 0.709 | 4/4 |
+| measure/solar_pv | 3/4 | 0.938 | 4/4 |
+| measure/wall_insulation | 1/3 | 0.833 | 3/3 |
+| street/flood | 0/1 | - | - |
+| refusal (3 types) | 3/3 | - | - |
+| **all checked** | **23/31** | **0.929** | **11/11** |
+
+All 32 answers passed the grounding check. 2 of 168 claims were dropped.
+
+What fails:
+- **Measure answers** (all 8 misses) leave out Oxford's city-wide HMO Article 4 direction
+  (`A4:7010009964`). The labels list it as a constraint, but it doesn't bear on a retrofit verdict.
+- **street/flood**: the model put all 26 homes in one sentence as Flood Zone 3. Two of them are on the
+  zone boundary, so code dropped the whole sentence (`RULE:NEAR-BOUNDARY`).
+- **Refusals**: the two address refusals pass only because the answer makes no claim. With no record id
+  to cite, the answer is empty, so it doesn't say why.
+
 ## Inference engineering
 
 All figures are measured. Costs are OpenRouter's per-request `usage.cost` from `logs/llm_usage.jsonl`.
@@ -331,14 +371,23 @@ Architecture).
 - **Article 4 scope**: every Article 4 direction appears in the constraint lookup, but only those that
   remove Part 1 (house/roof alterations) or Part 14 (renewables) rights feed retrofit verdicts. Oxford's
   city-wide HMO direction (Part 3 Class L, change of use) is reported and excluded (`RULE:ART4-SCOPE`).
+- **Heat pumps and Article 4**: only a direction that removes Part 14 Class G (air source heat pumps)
+  bears on a heat pump. The heat-pump assessment says so for every other direction, citing it by its
+  `A4:` id alone, and code drops any heat-pump claim that lists another removed right.
+- **Solar in a conservation area**: permitted development for solar (Part 14 Class A) excludes panels
+  on a wall fronting a highway.
 
 ## Known limitations
 
 - **Listed buildings**: most NHLE polygons are ~3 m² markers, and one entry often covers a terrace
-  (e.g. "4-15, WALTON STREET"). Homes are matched either by point-in-polygon (for real outlines) or by
-  house-number range on the same street within 80 m of the NHLE point. The method is shown with every
-  match. Entries whose names aren't addresses (churches, schools) only show as "nearby".
-  `make listed-report` lists every match and every unmatched entry with its parsed range, for auditing.
+  (e.g. "4-15, WALTON STREET"). Homes are matched three ways: point-in-polygon (for real NHLE outlines),
+  house-number range on the same street within 80 m of the NHLE point, or the home's UPRN being the UPRN
+  of an Oxford City Council listed-building outline (planning.data.gov.uk `listed-building-outline`).
+  The method is shown with every match. In the study area the outline UPRNs find the same 11 homes as
+  the other two methods, no more and no fewer. Entries whose names aren't addresses (churches, schools)
+  only show as "nearby". A flat with its own UPRN inside a listed building matches only through the
+  name or polygon methods. `make listed-report` lists every match, every unmatched entry with its
+  parsed range, and the outline-UPRN comparison, for auditing.
 - **Roof area**: OS Open Map Local merges terraces into one footprint, so roof share = footprint ÷ OS UPRNs
   in it (capped at half the EPC floor area for houses). Roof orientation is unknown, so PVGIS is run for
   south and east planes.

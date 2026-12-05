@@ -1,4 +1,5 @@
-"""Match NHLE list entries to homes by the house numbers in the entry name (e.g. '96-101, WALTON STREET')."""
+"""Match NHLE list entries to homes by the house numbers in the entry name (e.g. '96-101, WALTON STREET'),
+and parse the UPRN field of Oxford City Council's listed-building outlines."""
 from __future__ import annotations
 
 import re
@@ -50,3 +51,9 @@ def matches(entry_nums: set[str], house: str) -> bool:
     base = re.match(r"\d+", house).group()
     # '98A' is part of building 98 when the entry lists plain numbers (a range like 96-101)
     return base in entry_nums and base != house and not any(n.startswith(base) and n != base for n in entry_nums)
+
+
+def parse_uprns(field: str | None) -> list[int]:
+    """UPRNs in a listed-building-outline 'uprns' field. The council's values can carry a leading zero
+    or an invisible left-to-right mark: '010013990540' -> [10013990540], '\u200e200004678202' -> [...]."""
+    return [int(t) for t in re.findall(r"\d+", field or "") if int(t) > 0]

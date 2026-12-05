@@ -15,7 +15,7 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
 
-from retrofit_agent.listed_match import house_number, matches, parse_entry_addresses
+from retrofit_agent.listed_match import house_number, matches, parse_entry_addresses, parse_uprns
 from retrofit_agent.config import ADMIN_DATABASE_URL, DATABASE_URL, EPC_DIR, EXTRACT, ROOT, study_street_of
 
 OGL = "Open Government Licence v3.0"
@@ -102,6 +102,15 @@ def load(cur: psycopg.Cursor) -> dict[str, int]:
             (p["ListEntry"], p["Name"], p["Grade"], ms_to_date(p.get("ListDate")), p.get("hyperlink"),
              p["Easting"], p["Northing"], json.dumps(poly) if poly else None, json.dumps(poly) if poly else None))
     n["listed_building"] = len(fc("listed_point"))
+    for f in fc("listed_outline"):
+        p = f["properties"]
+        uprns = parse_uprns(p.get("uprns"))
+        cur.execute(f"INSERT INTO src.listed_building_outline VALUES (%s,%s,%s,{G4326})",
+                    (int(p["entity"]), int(p["listed-building"]), uprns[0] if uprns else None,
+                     json.dumps(f["geometry"])))
+        if len(uprns) > 1:
+            raise SystemExit(f"listed-building-outline {p['entity']}: more than one UPRN; extend the table")
+    n["listed_building_outline"] = len(fc("listed_outline"))
 
     # --- EA flood zones
     for f in fc("flood_zone"):
@@ -164,6 +173,13 @@ def load(cur: psycopg.Cursor) -> dict[str, int]:
                     cur.execute("INSERT INTO src.listed_home_match VALUES (%s,%s,'address_range',%s,%s) "
                                 "ON CONFLICT DO NOTHING",
                                 (uprn, entry, f"house number within NHLE entry '{name}'; home within 80 m of NHLE point", hn))
+    cur.execute("""
+        INSERT INTO src.listed_home_match
+        SELECT DISTINCT h.uprn, o.list_entry, 'outline_uprn',
+               'UPRN given to an Oxford City Council listed-building outline for this entry', NULL
+        FROM src.home h JOIN src.listed_building_outline o USING (uprn)
+        JOIN src.listed_building l ON l.list_entry = o.list_entry
+        ON CONFLICT DO NOTHING""")
     cur.execute("SELECT count(*) FROM src.listed_home_match")
     n["listed_home_match"] = cur.fetchone()[0]
 
@@ -172,6 +188,7 @@ def load(cur: psycopg.Cursor) -> dict[str, int]:
         "conservation-area": ("conservation_area", "planning.data.gov.uk (MHCLG); LPA: Oxford City Council"),
         "article-4-direction-area": ("article4_area", "planning.data.gov.uk (MHCLG); LPA: Oxford City Council"),
         "listed-building": ("listed_point", "Historic England (NHLE)"),
+        "listed-building-outline": ("listed_outline", "planning.data.gov.uk (MHCLG); LPA: Oxford City Council"),
         "flood-zone": ("flood_zone", "Environment Agency (Flood Map for Planning, Rivers and Sea)"),
         "permitted-development-right": ("pd_rights", "planning.data.gov.uk (MHCLG)"),
     }

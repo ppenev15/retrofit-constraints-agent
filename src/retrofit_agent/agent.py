@@ -61,6 +61,9 @@ copied exactly (e.g. CA:44015795, EPC:local-0123456789abcdef, RULE:LBC, DS:flood
   record (CA:, A4:, NHLE:, FZ:), or the DS: id when the tool found none.
 - Article 4 records with "relevant_to_retrofit": false (e.g. the city-wide HMO direction) may be listed
   as constraints but must not be used to justify a retrofit verdict.
+- Heat pumps: only an Article 4 direction that removes Part 14 Class G (PDR:14G) bears on a heat pump.
+  When the answer is about heat pumps, name an Article 4 direction with its A4: id only; never list or
+  cite the other rights it removes (PDR: ids other than PDR:14G).
 - Do not write caveats, disclaimers or "confirm with the council" advice: the app adds a fixed caveat.
   Exception: a constraint with "near_boundary" entries must be stated as "on the boundary - check", with
   its distance, citing its record id and RULE:NEAR-BOUNDARY; never say the home is clearly in or out.
@@ -171,10 +174,39 @@ def _unalias_claims(claims: list) -> list:
     return out
 
 
-def validate_claims(claims: list[dict], known: set[str], near_ids: frozenset[str] | set[str] = frozenset()
-                    ) -> tuple[list[dict], list[dict], list[str]]:
+HP_RIGHT = "PDR:14G"
+# A permitted-development right code in claim text, e.g. "1A", "Class 14A", "2C", "3L" (not 14G).
+_RIGHT_CODE_RE = re.compile(r"\b(?i:class\s+)?(?!14G\b)(?:[1-9]|1[0-9]|2[0-9])[A-Z]\b")  # "4.0m" is not one
+MEASURES = {"heat_pump", "solar_pv", "wall_insulation", "constraints"}
+_MEASURE_TOOLS = {"assess_heat_pump": "heat_pump", "assess_solar_pv": "solar_pv",
+                  "assess_wall_insulation": "wall_insulation", "get_planning_constraints": "constraints"}
+
+
+def heat_pump_only(intent: dict, tool_calls: list[dict]) -> bool:
+    """True when the question is about heat pumps alone: from the parsed intent, or (if that has no
+    valid measures) from the assessment tools called. Planning constraints fetched only as evidence
+    for a heat-pump verdict do not count as a request for constraints."""
+    measures = set(intent.get("measures") or []) & MEASURES if isinstance(intent, dict) else set()
+    if not measures:
+        measures = {_MEASURE_TOOLS[c["name"]] for c in tool_calls if c["name"] in _MEASURE_TOOLS} - {"constraints"}
+    return measures == {"heat_pump"}
+
+
+def _non_hp_rights(text: str, ids: list[str]) -> list[str]:
+    """Article 4 rights other than Part 14 Class G that a claim lists (by id or by code in the text)."""
+    cited = [i for i in ids if i.startswith("PDR:") and i != HP_RIGHT]
+    if re.search(r"article\s*4|permitted development|\bPD\b", text, re.I):
+        cited += [m.group(0) for m in _RIGHT_CODE_RE.finditer(text)]
+    return cited
+
+
+def validate_claims(claims: list[dict], known: set[str], near_ids: frozenset[str] | set[str] = frozenset(),
+                    hp_only: bool = False) -> tuple[list[dict], list[dict], list[str]]:
     """-> (kept, unsupported, stripped ids). Deterministic; see module docstring.
-    near_ids: record ids of designations the home is on the boundary of (grounding.near_boundary_ids)."""
+    near_ids: record ids of designations the home is on the boundary of (grounding.near_boundary_ids).
+    hp_only: the question is about heat pumps alone (heat_pump_only); then no claim may list an
+    Article 4 right other than Part 14 Class G. In any answer, a verdict claim about heat pumps may not
+    either. A constraints claim in a broader answer may ("... removes 3L and does not control heat pumps")."""
     kept, unsupported, stripped = [], [], []
     for c in claims:
         text = grounding.CITE_RE.sub("", str(c.get("text", ""))).strip()
@@ -195,6 +227,11 @@ def validate_claims(claims: list[dict], known: set[str], near_ids: frozenset[str
         missing = grounding.missing_constraint_kinds(text, good)
         if missing:
             unsupported.append({**claim, "reason": f"mentions {', '.join(missing)} without a matching record id"})
+            continue
+        hp_claim = hp_only or (section == "verdict" and re.search(r"heat\s*pump", text, re.I))
+        if hp_claim and (wrong := _non_hp_rights(text, good)):
+            unsupported.append({**claim, "reason": f"lists Article 4 rights that do not cover heat pumps "
+                                                   f"({', '.join(dict.fromkeys(wrong))}); only Part 14 Class G does"})
             continue
         if (near := [i for i in good if i in near_ids]) and not re.search(r"\bboundar", text, re.I):
             unsupported.append({**claim, "reason": f"states {', '.join(near)} as a clean in/out, but the home "
@@ -273,7 +310,8 @@ def answer(question: str, max_steps: int = 6, final_provider: str | None = None,
         claims = []  # unparseable answer: nothing is shown
     known = grounding.known_ids_from(run.tool_outputs)
     run.claims, run.unsupported, run.stripped_ids = validate_claims(
-        claims, known, grounding.near_boundary_ids(run.tool_outputs))
+        claims, known, grounding.near_boundary_ids(run.tool_outputs),
+        hp_only=heat_pump_only(run.intent, run.tool_calls))
     run.answer = render(run.claims)
     run.grounding_issues = [i.__dict__ for i in grounding.check(run.answer, known)]  # second line
     run.usage = llm.usage_summary(run.run_id)
