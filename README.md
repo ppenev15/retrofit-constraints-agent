@@ -7,12 +7,14 @@ An LLM tool-use agent that answers, for homes on six streets in Jericho and Osne
 
 **Every claim cites a source record id**, such as `[CA:44015795]`, `[NHLE:1047101]` or
 `[FZ:Flood_Zones_2_3_Rivers_and_Sea.116654]`. The model returns its answer as structured claims
-(`{"section": "verdict"|"constraints", "text", "ids"}`, a strict JSON schema), and code appends one fixed
+(`{"section": "verdict"|"constraints"|"homes"|"refusal"|"clarification", "text", "ids"}`, a strict
+JSON schema; street answers are one "homes" claim per home), and code appends one fixed
 caveat to every answer: "These are rule summaries, not legal advice. Confirm with the local planning
 authority before starting work." Code then checks every claim, with no LLM involved:
 - Each id must have been returned by a tool in this run. Unknown ids are stripped.
 - A claim that mentions a constraint must cite a record of that kind.
-- A claim left with no valid id is dropped and listed as **unsupported**.
+- A claim left with no valid id is dropped and listed as **unsupported**. The exception is a "refusal"
+  or "clarification" claim, which needs no id but is dropped if it states a constraint.
 
 Code renders the kept claims as text. The sentence-level grounding checker
 (`src/retrofit_agent/grounding.py`) runs on the rendered text as a second line of defence. A "not found"
@@ -246,41 +248,56 @@ uncached) cost $0.0141: Haiku extract and loop $0.0005, Sonnet answer $0.0136.
 
 32 questions in `eval/questions.jsonl`: constraint lookups, one measure each (heat pump, solar, wall
 insulation), two street questions and three refusals. Homes appear as UPRNs only. Eval labels were
-reviewed by the author with AI assistance, checked against official list entries. 31 are `checked`;
-q029 (listed homes on Walton Street) is still `unchecked` and is not scored. See LABELLING.md.
+reviewed by the author with AI assistance, checked against official list entries. All 32 are `checked`.
+See LABELLING.md.
 
 A question counts as correct when every check that applies passes:
+- the answer is not empty
 - the grounding check
 - every expected constraint id cited
 - the tool verdict matching the label
 - for street questions, exactly the expected homes named, each citing the record asked for
-- for refusals, no constraint claim
+- for "outside the study area" and "which home?" questions, a refusal or clarification claim and no
+  constraint claim
 - for heat pumps, no Article 4 right listed other than Part 14 Class G
 
-Run of 2026-12-05 (Haiku 5.5 tools + Sonnet 5.5 answer, $0.62):
+Constraint recall is scored two ways:
+- **strict**: every labelled id.
+- **relevant-only**: for measure questions, without the Article 4 directions the tools mark
+  `RULE:ART4-SCOPE`. Those directions don't bear on retrofit; here it is Oxford's city-wide HMO direction,
+  `A4:7010009964`. The labels are the same for both.
 
-| question type | correct | constraint id recall | verdict match |
-|---|---|---|---|
-| constraints/flat | 4/4 | 1.000 | - |
-| constraints/flood3 | 4/4 | 1.000 | - |
-| constraints/jericho_plain | 4/4 | 1.000 | - |
-| constraints/listed | 4/4 | 1.000 | - |
-| measure/heat_pump | 0/4 | 0.709 | 4/4 |
-| measure/solar_pv | 3/4 | 0.938 | 4/4 |
-| measure/wall_insulation | 1/3 | 0.833 | 3/3 |
-| street/flood | 0/1 | - | - |
-| refusal (3 types) | 3/3 | - | - |
-| **all checked** | **23/31** | **0.929** | **11/11** |
+Answers have two more claim types:
+- **Street answers** are one claim per home, and code renders the list. A home on a zone boundary keeps its
+  check note in its own line, and only its own boundary ids apply to it.
+- **Refusal and clarification claims** need no ids. Code drops one if it states a constraint (a question,
+  such as "…check whether it is listed", is not a statement).
 
-All 32 answers passed the grounding check. 2 of 168 claims were dropped.
+Correct, strict / relevant-only, before and after those changes. Both runs used Haiku 5.5 for the tools
+and Sonnet 5.5 for the answer. "Before" is the first run of 2026-12-05 ($0.62), rescored with the current
+scoring and all 32 labels. "After" is the second run ($0.54).
 
-What fails:
-- **Measure answers** (all 8 misses) leave out Oxford's city-wide HMO Article 4 direction
-  (`A4:7010009964`). The labels list it as a constraint, but it doesn't bear on a retrofit verdict.
-- **street/flood**: the model put all 26 homes in one sentence as Flood Zone 3. Two of them are on the
-  zone boundary, so code dropped the whole sentence (`RULE:NEAR-BOUNDARY`).
-- **Refusals**: the two address refusals pass only because the answer makes no claim. With no record id
-  to cite, the answer is empty, so it doesn't say why.
+| question type | before | after | constraint recall, after (strict / relevant) | verdict match |
+|---|---|---|---|---|
+| constraints/flat | 4/4 / 4/4 | 4/4 / 4/4 | 1.000 / 1.000 | - |
+| constraints/flood3 | 4/4 / 4/4 | 4/4 / 4/4 | 1.000 / 1.000 | - |
+| constraints/jericho_plain | 4/4 / 4/4 | 4/4 / 4/4 | 1.000 / 1.000 | - |
+| constraints/listed | 4/4 / 4/4 | 4/4 / 4/4 | 1.000 / 1.000 | - |
+| measure/heat_pump | 0/4 / 4/4 | 0/4 / 4/4 | 0.709 / 1.000 | 4/4 |
+| measure/solar_pv | 3/4 / 4/4 | 2/4 / 4/4 | 0.875 / 1.000 | 4/4 |
+| measure/wall_insulation | 1/3 / 3/3 | 0/3 / 3/3 | 0.750 / 1.000 | 3/3 |
+| refusal/out_of_area | 0/1 / 0/1 | 1/1 / 1/1 | - | - |
+| refusal/no_address | 0/1 / 0/1 | 1/1 / 1/1 | - | - |
+| refusal/unknown_constraint | 1/1 / 1/1 | 1/1 / 1/1 | - | - |
+| street/flood | 0/1 / 0/1 | 1/1 / 1/1 | - | - |
+| street/listed | 0/1 / 0/1 | 0/1 / 0/1 | - | - |
+| **all** | **21/32 / 28/32** | **22/32 / 31/32** | **0.911 / 1.000** (before 0.929 / 1.000) | **11/11** |
+
+After the changes, all 32 answers pass the grounding check and none is empty.
+- **Strict misses**: every measure answer that misses leaves out the HMO direction. That accounts for
+  all of the strict/relevant gap.
+- **street/listed** (q029) names 7 of the 11 listed homes. `search_homes` returns at most 50 homes,
+  and Walton Street has 176, so the loop never checks the other four (NHLE 1392942, 96-101).
 
 ## Inference engineering
 

@@ -246,3 +246,13 @@ def test_heat_pump_names_article_4_directions_without_their_other_rights():
     a4 = [f for f in out["facts"] if any(c.startswith("A4:") for c in f["cite"])]
     assert a4 and all("Part 14 Class G" in f["claim"] for f in a4)
     assert not [c for f in out["facts"] for c in f["cite"] if c.startswith("PDR:") and c != "PDR:14G"]
+
+
+def test_near_boundary_ids_per_home_on_a_street():
+    from retrofit_agent import grounding
+    outs = [tools.get_planning_constraints(h["uprn"])
+            for h in tools.search_homes(street="East Street")["result"]["homes"]]
+    pooled, by_home = grounding.near_boundary_ids(outs), grounding.near_boundary_ids_by_home(outs)
+    assert len(by_home) == len(outs) == 26
+    near_homes = [u for u, ids in by_home.items() if ids]
+    assert 0 < len(near_homes) < 26 and pooled == set().union(*by_home.values())

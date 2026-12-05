@@ -87,7 +87,7 @@ eval labels.
   for the numbers.
 - Demo: about $0.040 for the 3 example homes, 22 claims kept and 0 dropped.
 - Spend so far (log sums): about $0.157 + $0.043 + $0.044 + $0.293 (bench) + $0.040 + $0.014 (web live
-  test) + $0.011 (synthetic live test) + $0.618 (eval 2026-12-05), roughly $1.22 of $3.
+  test) + $0.011 (synthetic live test) + $0.618 + $0.538 (evals 2026-12-05), roughly $1.76 of $3.
 - Web map: added 2026-12-03 (FastAPI + MapLibre 5.24.1 from unpkg with SRI). Fixes on 2026-12-03:
   - Transform is OSTN15 (grid in the image).
   - Public demo mode with synthetic EPC.
@@ -111,11 +111,16 @@ eval labels.
   clipped to the pan-limit box. The OS logo and links are shown.
 - Reloading with OSTN15 moved 3 homes at flood-zone edges (2 now outside FZ2, 1 has a different FZ3
   record id). None is in the eval.
-- Eval: 32 questions. Labels were imported 2026-12-05: 31 checked. q029 is unchecked, and the owner decides
-  after the listed-matcher report. Eval run 2026-12-05 ($0.62): 23/31 correct, constraint recall 0.929,
-  verdicts 11/11, grounding 32/32. The 8 misses are measure answers that leave out the HMO A4
-  (`A4:7010009964`). q028 failed because a sentence naming 26 homes, 2 of them near-boundary, was dropped.
-  The two address refusals are empty answers. The README "Evaluation" section has the per-type table.
+- Eval: 32 questions, all checked. q029 was checked by the owner 2026-12-05. Scoring (owner, 2026-12-05):
+  - Strict and relevant-only constraint recall; relevant-only excludes `RULE:ART4-SCOPE` directions in
+    measure questions. Report both everywhere.
+  - Empty answers fail.
+  - Street answers are one "homes" claim per home, checked against that home's own boundary ids.
+  - "refusal"/"clarification" claims need no ids but may state no constraint.
+  Runs: before $0.62, after $0.54. The after run scored 22/32 strict and 31/32 relevant-only. The only
+  relevant-only failure is q029: `search_homes` caps at 50 of Walton Street's 176 homes. README
+  "Evaluation" has the per-type table. `scripts/eval.py --rescore <results files>` rescores saved runs
+  with no LLM.
 - Listed matcher 3 (2026-12-05): `outline_uprn`, from the UPRNs in Oxford City Council's
   `listed-building-outline` (planning.data.gov.uk, OGL). It finds the same 11 homes, with no additions.
   The q029 candidates NHLE 1051618 (UPRN 100120841706) and 1392943 (UPRN 100121296175) are not EPC
@@ -138,10 +143,9 @@ eval labels.
 
 ## Next steps
 
-1. Owner decides q029 (the listed-matcher report found no missed homes).
-2. Owner decides whether measure answers should list the HMO Article 4 direction (the prompt could
-   ask for every A4 id in the constraints section). Re-running the eval costs about $0.62.
-3. `make eval-labels` with `FORCE=1` only if asked, since it overwrites the owner's CSV.
+1. Owner decides whether street questions get a street-level filter (e.g. listed homes on a street) so
+   q029 can see all 176 Walton Street homes. Re-running the eval costs about $0.55–0.62.
+2. `make eval-labels` with `FORCE=1` only if asked, since it overwrites the owner's CSV.
 4. Open items:
    - Verify the EA flood-map and PVGIS licences by hand (DATA_LICENCES.md marks them as not verified).
    - Decide whether area runs should use mode B by default.

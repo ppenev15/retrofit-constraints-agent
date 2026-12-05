@@ -64,12 +64,31 @@ def near_boundary_ids(tool_outputs: list[dict]) -> set[str]:
     """Record ids the tools reported as near_boundary (the home is within NEAR_BOUNDARY_M of the edge)."""
     ids: set[str] = set()
     for o in tool_outputs:
-        res = o.get("result")
-        if isinstance(res, dict):
-            for v in res.values():
-                if isinstance(v, dict) and v.get("near_boundary"):   # beside any status
-                    ids.update(r["id"] for r in v["near_boundary"])
-                    ids.update([v["checked"]] if v.get("checked") else [])   # "none found" is not clean either
-                    if "edges" in v:   # flood: the zone ids at the point too, so no flood claim is a clean in/out
-                        ids.update(r["id"] for r in v.get("records", []))
+        ids |= _near_ids_of(o)
+    return ids
+
+
+def near_boundary_ids_by_home(tool_outputs: list[dict]) -> dict[str, set[str]]:
+    """The same, per home: {uprn: ids} for each tool output about one home (exactly one UPRN: citation).
+    Used for street answers, where each claim is about one home: a home on a zone edge must not make
+    the same zone id a boundary case for its neighbours."""
+    by_home: dict[str, set[str]] = {}
+    for o in tool_outputs:
+        uprns = [c.split(":", 1)[1] for c in o.get("citations", {}) if c.startswith("UPRN:")]
+        if len(uprns) == 1:
+            by_home.setdefault(uprns[0], set()).update(_near_ids_of(o))
+    return by_home
+
+
+def _near_ids_of(o: dict) -> set[str]:
+    ids: set[str] = set()
+    res = o.get("result")
+    if not isinstance(res, dict):
+        return ids
+    for v in res.values():
+        if isinstance(v, dict) and v.get("near_boundary"):   # beside any status
+            ids.update(r["id"] for r in v["near_boundary"])
+            ids.update([v["checked"]] if v.get("checked") else [])   # "none found" is not clean either
+            if "edges" in v:   # flood: the zone ids at the point too, so no flood claim is a clean in/out
+                ids.update(r["id"] for r in v.get("records", []))
     return ids

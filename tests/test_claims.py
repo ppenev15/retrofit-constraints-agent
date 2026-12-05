@@ -58,7 +58,7 @@ def test_cache_breakpoints_system_only():
 def test_fixed_caveat_and_no_caveats_section():
     from retrofit_agent.agent import CAVEAT, CLAIMS_FORMAT
     sections = CLAIMS_FORMAT["json_schema"]["schema"]["properties"]["claims"]["items"]["properties"]["section"]
-    assert sections["enum"] == ["verdict", "constraints"]
+    assert sections["enum"] == ["verdict", "constraints", "homes", "refusal", "clarification"]
     kept, unsup, _ = validate_claims(
         [{"section": "caveats", "text": "Confirm with the council.", "ids": ["RULE:LBC"]}], KNOWN)
     assert not kept and unsup[0]["reason"] == "unknown section 'caveats'"
@@ -143,3 +143,67 @@ def test_heat_pump_only_from_intent_or_tools():
     calls = [{"name": "get_planning_constraints"}, {"name": "assess_heat_pump"}]
     assert heat_pump_only({}, calls) and heat_pump_only({"measures": ["bogus"]}, calls)
     assert not heat_pump_only({}, calls + [{"name": "assess_solar_pv"}])
+
+
+def test_street_answer_is_one_claim_per_home_rendered_in_uprn_order():
+    known = {"FZ:3", "UPRN:20", "UPRN:10", "UPRN:30", "RULE:NEAR-BOUNDARY"}
+    kept, unsup, _ = validate_claims([
+        {"section": "homes", "text": "UPRN 20 is in Flood Zone 3.", "ids": ["FZ:3", "UPRN:20"]},
+        {"section": "homes", "text": "UPRN 30 is in Flood Zone 3, on the boundary - check: 4.0 m inside "
+                                     "the Zone 2 edge.", "ids": ["FZ:3", "UPRN:30", "RULE:NEAR-BOUNDARY"]},
+        {"section": "homes", "text": "UPRN 10 is in Flood Zone 3.", "ids": ["FZ:3", "UPRN:10"]},
+        {"section": "homes", "text": "UPRN 10 and UPRN 20 are in Flood Zone 3.", "ids": ["FZ:3"]},
+    ], known)
+    assert len(kept) == 3 and [u["reason"] for u in unsup] == [
+        "a homes claim must be about exactly one home (names 2)"]
+    text = render(kept)
+    assert text.startswith("**Homes**\n- UPRN 10 ") and text.index("UPRN 20") < text.index("UPRN 30")
+    # a near-boundary home is dropped on its own line only, when it loses its check note
+    kept, unsup, _ = validate_claims([
+        {"section": "homes", "text": "UPRN 20 is in Flood Zone 3.", "ids": ["FZ:3", "UPRN:20"]},
+        {"section": "homes", "text": "UPRN 30 is in Flood Zone 3.", "ids": ["FZ:4", "UPRN:30"]},
+    ], known | {"FZ:4"}, near_ids={"FZ:4"})
+    assert [k["ids"][-1] for k in kept] == ["UPRN:20"] and "boundary" in unsup[0]["reason"]
+
+
+def test_refusal_and_clarification_need_no_ids_but_state_no_constraint():
+    kept, unsup, _ = validate_claims([
+        {"section": "refusal", "text": "That address is outside the study area, so I cannot answer.", "ids": []},
+        {"section": "clarification", "text": "Which home do you mean?", "ids": []},
+        {"section": "refusal", "text": "It is outside the study area, so not in a conservation area.", "ids": []},
+        {"section": "refusal", "text": "I cannot answer this.", "ids": ["CA:1"]},
+        {"section": "verdict", "text": "I cannot answer this.", "ids": []},
+    ], KNOWN)
+    assert [k["section"] for k in kept] == ["refusal", "clarification"]
+    assert [u["reason"].split(" (")[0] for u in unsup] == [
+        "a refusal may not state a constraint", "a refusal may not state a constraint", "no valid id"]
+    text = render(kept)
+    assert "**Not answered**\n- That address is outside the study area, so I cannot answer.\n" in text
+    assert "**Clarification needed**\n- Which home do you mean?\n" in text
+    assert grounding.check(text, KNOWN) == []
+
+
+def test_street_homes_use_their_own_boundary_ids():
+    """Street answer: one home on the Zone 3 edge must not make the zone a boundary case for the others."""
+    known = {"FZ:3", "UPRN:10", "UPRN:20", "RULE:NEAR-BOUNDARY"}
+    claims = [{"section": "homes", "text": "UPRN 10 is in Flood Zone 3.", "ids": ["FZ:3", "UPRN:10"]},
+              {"section": "homes", "text": "UPRN 20 is in Flood Zone 3.", "ids": ["FZ:3", "UPRN:20"]}]
+    kept, unsup, _ = validate_claims(claims, known, near_ids={"FZ:3"},
+                                     near_by_home={"10": set(), "20": {"FZ:3"}})
+    assert [k["ids"][1] for k in kept] == ["UPRN:10"] and "boundary" in unsup[0]["reason"]
+    # without per-home ids (single-home questions) every claim is checked against all of them
+    kept, _, _ = validate_claims(claims, known, near_ids={"FZ:3"})
+    assert kept == []
+
+
+def test_clarification_may_ask_about_a_constraint():
+    kept, unsup, _ = validate_claims([
+        {"section": "clarification", "text": "Which home do you mean? Please give its UPRN so I can check "
+                                             "whether it is listed.", "ids": []},
+        {"section": "clarification", "text": "Which home? It is in a conservation area.", "ids": []},
+    ], KNOWN)
+    assert [k["text"][:10] for k in kept] == ["Which home"] and len(kept) == 1
+    assert unsup[0]["reason"].startswith("a clarification may not state a constraint")
+    from retrofit_agent.agent import second_line_check
+    assert second_line_check(kept, KNOWN) == []
+    assert second_line_check([{"section": "refusal", "text": "It is not listed.", "ids": []}], KNOWN)

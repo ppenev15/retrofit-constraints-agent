@@ -9,6 +9,10 @@
    no valid id, or failing the constraint rule, is dropped and listed as "unsupported". A claim citing
    a designation the home is on the boundary of (a near_boundary entry; for flood, any flood id once a
    zone edge is near) must say "boundary", or it is dropped: a near-boundary designation is never stated as a clean in/out (RULE:NEAR-BOUNDARY).
+   Street answers are one "homes" claim per home (a claim naming more or fewer than one home is
+   dropped), so a near-boundary home only affects its own line. "refusal" / "clarification" claims
+   may have no ids but are dropped if they mention or cite any constraint. Heat-pump claims may not
+   list Article 4 rights other than Part 14 Class G.
 5. Code renders the kept claims as text; the sentence-level grounding checker runs on that text as a
    second line of defence.
 
@@ -69,9 +73,17 @@ copied exactly (e.g. CA:44015795, EPC:local-0123456789abcdef, RULE:LBC, DS:flood
   its distance, citing its record id and RULE:NEAR-BOUNDARY; never say the home is clearly in or out.
   For a flood zone, give the zone the data puts the home in and the near edge, e.g. "Flood Zone 3, on
   the boundary - check: 4.0 m inside the Zone 2 edge".
-- If the home was not found or the question is out of scope, say so in one claim citing the DS: or
-  UPRN: id you have; if you have no id at all, submit no claims.
-- Sections: "verdict" (one or two per measure) and "constraints". Keep it short."""
+- Street questions: write one claim per home in section "homes", only for the homes that answer the
+  question (e.g. the listed ones). Each claim is about that one home: start the text with "UPRN <n>" and
+  cite its record ids. A home with "near_boundary" entries keeps its "on the boundary - check" note,
+  with the distance, in its own claim. Code renders the list.
+- If the question is out of scope (e.g. outside the study area, or about data the tools do not have),
+  write one claim in section "refusal" saying so. If the home cannot be identified, write one claim
+  in section "clarification" asking which home. These two sections may have "ids": [] and must not
+  name or state any constraint (no conservation area, Article 4, listing or flood zone). Never
+  submit an empty answer.
+- Sections: "verdict" (one or two per measure), "constraints", "homes", "refusal", "clarification".
+  Keep it short."""
 
 EXTRACT = """Extract the request as JSON with keys: "uprn" (integer or null), "street" (string or null),
 "measures" (subset of ["heat_pump","solar_pv","wall_insulation","constraints"]; all if unspecified).
@@ -82,10 +94,20 @@ CLAIMS_FORMAT = {"type": "json_schema", "json_schema": {"name": "answer", "stric
         "type": "array", "items": {
             "type": "object", "additionalProperties": False, "required": ["section", "text", "ids"],
             "properties": {
-                "section": {"type": "string", "enum": ["verdict", "constraints"]},
+                "section": {"type": "string", "enum": ["verdict", "constraints", "homes", "refusal",
+                                                       "clarification"]},
                 "text": {"type": "string", "description": "one sentence, no ids"},
                 "ids": {"type": "array", "items": {"type": "string"}}}}}}}}}
-SECTIONS = {"verdict": "Verdict", "constraints": "Constraints"}
+SECTIONS = {"verdict": "Verdict", "constraints": "Constraints", "homes": "Homes",
+            "refusal": "Not answered", "clarification": "Clarification needed"}
+NO_ID_SECTIONS = {"refusal", "clarification"}   # may carry no ids, but may never state a constraint
+CONSTRAINT_PREFIXES = ("CA:", "A4:", "NHLE:", "FZ:")
+_UPRN_RE = re.compile(r"\bUPRN[: ]\s*(\d+)")
+
+
+def claim_uprns(text: str, ids: list[str]) -> set[str]:
+    """Homes a claim names, from its text ("UPRN 123") and its UPRN: ids."""
+    return set(_UPRN_RE.findall(text)) | {i.split(":", 1)[1] for i in ids if i.startswith("UPRN:")}
 # Appended by code to every answer; not a claim, so it carries no ids and is not written by the model.
 CAVEAT = ("These are rule summaries, not legal advice. "
           "Confirm with the local planning authority before starting work.")
@@ -200,10 +222,20 @@ def _non_hp_rights(text: str, ids: list[str]) -> list[str]:
     return cited
 
 
+def _statements(text: str) -> str:
+    """The text without its questions, direct ("Is it listed?") or embedded ("... so I can check whether
+    it is listed."): what is left states something."""
+    sents = [x for x in grounding.SENT_RE.split(text) if x and not x.rstrip().endswith("?")]
+    return " ".join(re.sub(r"\b(?:whether|if)\b[^.!?]*", "", x, flags=re.I) for x in sents)
+
+
 def validate_claims(claims: list[dict], known: set[str], near_ids: frozenset[str] | set[str] = frozenset(),
-                    hp_only: bool = False) -> tuple[list[dict], list[dict], list[str]]:
+                    hp_only: bool = False, near_by_home: dict[str, set[str]] | None = None
+                    ) -> tuple[list[dict], list[dict], list[str]]:
     """-> (kept, unsupported, stripped ids). Deterministic; see module docstring.
     near_ids: record ids of designations the home is on the boundary of (grounding.near_boundary_ids).
+    near_by_home: {uprn: near ids} (grounding.near_boundary_ids_by_home). A "homes" claim is about one
+    home, so it is checked against that home's boundary ids only, not those of the other homes.
     hp_only: the question is about heat pumps alone (heat_pump_only); then no claim may list an
     Article 4 right other than Part 14 Class G. In any answer, a verdict claim about heat pumps may not
     either. A constraints claim in a broader answer may ("... removes 3L and does not control heat pumps")."""
@@ -221,8 +253,23 @@ def validate_claims(claims: list[dict], known: set[str], near_ids: frozenset[str
         if section not in SECTIONS:
             unsupported.append({**claim, "ids": ids, "reason": f"unknown section {section!r}"})
             continue
+        if section in NO_ID_SECTIONS:
+            # a question ("Which home? Is it listed?") states nothing; any other sentence may not
+            # mention a constraint
+            kinds = [n for n, (pat, _) in grounding.CONSTRAINTS.items() if pat.search(_statements(text))]
+            if kinds or any(i.startswith(CONSTRAINT_PREFIXES) for i in good):
+                unsupported.append({**claim, "reason": f"a {section} may not state a constraint "
+                                                       f"({', '.join(kinds) or 'constraint record cited'})"})
+                continue
+            stripped += bad
+            kept.append(claim)
+            continue
         if not good:
             unsupported.append({**claim, "ids": ids, "reason": "no valid id" + (f" (unknown: {bad})" if bad else "")})
+            continue
+        if section == "homes" and len(homes := claim_uprns(text, good)) != 1:
+            unsupported.append({**claim, "reason": f"a homes claim must be about exactly one home "
+                                                   f"(names {len(homes)})"})
             continue
         missing = grounding.missing_constraint_kinds(text, good)
         if missing:
@@ -233,7 +280,10 @@ def validate_claims(claims: list[dict], known: set[str], near_ids: frozenset[str
             unsupported.append({**claim, "reason": f"lists Article 4 rights that do not cover heat pumps "
                                                    f"({', '.join(dict.fromkeys(wrong))}); only Part 14 Class G does"})
             continue
-        if (near := [i for i in good if i in near_ids]) and not re.search(r"\bboundar", text, re.I):
+        claim_near = near_ids
+        if section == "homes" and near_by_home is not None:
+            claim_near = near_by_home.get(next(iter(claim_uprns(text, good))), set())
+        if (near := [i for i in good if i in claim_near]) and not re.search(r"\bboundar", text, re.I):
             unsupported.append({**claim, "reason": f"states {', '.join(near)} as a clean in/out, but the home "
                                                    "is on its boundary (RULE:NEAR-BOUNDARY)"})
             continue
@@ -242,10 +292,29 @@ def validate_claims(claims: list[dict], known: set[str], near_ids: frozenset[str
     return kept, unsupported, stripped
 
 
+def second_line_check(claims: list[dict], known: set[str]) -> list:
+    """The sentence-level grounding checker on the rendered answer. Refusal / clarification lines carry
+    no ids, so they are checked without their questions ("... so I can check whether it is listed.")."""
+    issues = grounding.check(render([c for c in claims if c["section"] not in NO_ID_SECTIONS]), known)
+    for c in claims:
+        if c["section"] in NO_ID_SECTIONS:
+            issues += grounding.check(_statements(c["text"]), known)
+    return issues
+
+
+def _home_key(c: dict) -> int:
+    return min((int(u) for u in claim_uprns(c["text"], c["ids"])), default=0)
+
+
 def render(claims: list[dict]) -> str:
+    """Claims grouped by section; street answers ("homes") as one line per home, ordered by UPRN."""
     out = []
     for sec, title in SECTIONS.items():
-        lines = [f"- {c['text']} " + " ".join(f"[{i}]" for i in c["ids"]) for c in claims if c["section"] == sec]
+        cs = [c for c in claims if c["section"] == sec]
+        if sec == "homes":
+            cs.sort(key=_home_key)
+        lines = [f"- {c['text']} " + " ".join(f"[{i}]" for i in c["ids"]) for c in cs]
+        lines = [line.rstrip() for line in lines]
         if lines:
             out += [f"**{title}**", *lines, ""]
     out += ["**Caveat**", CAVEAT]
@@ -301,7 +370,7 @@ def answer(question: str, max_steps: int = 6, final_provider: str | None = None,
                          for tc, content in zip(run.tool_calls, sent))
     r = llm.complete("answer", [{"role": "system", "content": ANSWER_SYSTEM},
                                 {"role": "user", "content": f"{user}\n\nTool results:\n{evidence or '(none)'}"}],
-                     response_format=CLAIMS_FORMAT, max_tokens=2000, run_id=run.run_id,
+                     response_format=CLAIMS_FORMAT, max_tokens=4000, run_id=run.run_id,
                      prompt_cache="system" if final_cache else False, provider_pin=final_provider)
     try:
         text = (r.message.get("content") or "").strip().removeprefix("```json").removesuffix("```").strip()
@@ -311,9 +380,10 @@ def answer(question: str, max_steps: int = 6, final_provider: str | None = None,
     known = grounding.known_ids_from(run.tool_outputs)
     run.claims, run.unsupported, run.stripped_ids = validate_claims(
         claims, known, grounding.near_boundary_ids(run.tool_outputs),
-        hp_only=heat_pump_only(run.intent, run.tool_calls))
+        hp_only=heat_pump_only(run.intent, run.tool_calls),
+        near_by_home=grounding.near_boundary_ids_by_home(run.tool_outputs))
     run.answer = render(run.claims)
-    run.grounding_issues = [i.__dict__ for i in grounding.check(run.answer, known)]  # second line
+    run.grounding_issues = [i.__dict__ for i in second_line_check(run.claims, known)]
     run.usage = llm.usage_summary(run.run_id)
     return run
 
