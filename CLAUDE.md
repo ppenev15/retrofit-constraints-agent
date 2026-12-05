@@ -88,7 +88,7 @@ eval labels.
   for the numbers.
 - Demo: about $0.040 for the 3 example homes, 22 claims kept and 0 dropped.
 - Spend so far (log sums): about $0.157 + $0.043 + $0.044 + $0.293 (bench) + $0.040 + $0.014 (web live
-  test) + $0.011 (synthetic live test) + $0.618 + $0.538 + $0.012 (evals 2026-12-05), roughly $1.77 of $3.
+  test) + $0.011 (synthetic live test) + $0.618 + $0.538 + $0.012 + $0.389 (evals 2026-12-05), roughly $2.16 of $3.
 - Web map: added 2026-12-03 (FastAPI + MapLibre 5.24.1 from unpkg with SRI). Fixes on 2026-12-03:
   - Transform is OSTN15 (grid in the image).
   - Public demo mode with synthetic EPC.
@@ -120,9 +120,11 @@ eval labels.
   - "refusal"/"clarification" claims need no ids but may state no constraint.
   Runs: before $0.62, after $0.54. q029 was re-run 2026-12-05 ($0.0115) with the new street tool
   `homes_with_constraint` (every home on a street with a given constraint, no cap; `search_homes` now
-  reports `truncated`). Now 23/32 strict and 32/32 relevant-only; the strict misses are only the HMO
-  A4 in measure answers. README "Evaluation" has the per-type table. `scripts/eval.py --rescore <results files>` rescores saved runs
-  with no LLM.
+  reports `truncated`). Final single run of all 32 (2026-12-05, cache off, $0.389,
+  129 calls): 26/32 strict, 32/32 relevant-only. The strict misses are q021–q026 leaving out the HMO
+  A4. README "Evaluation" has the per-type table. `scripts/eval.py --rescore <results files>` rescores
+  saved runs with no LLM. `homes_with_constraint` output peaks at ~7.5K of the 8K cap (Great Clarendon
+  flood); larger areas need paging.
 - Listed matcher 3 (2026-12-05): `outline_uprn`, from the UPRNs in Oxford City Council's
   `listed-building-outline` (planning.data.gov.uk, OGL). It finds the same 11 homes, with no additions.
   The q029 candidates NHLE 1051618 (UPRN 100120841706) and 1392943 (UPRN 100121296175) are not EPC

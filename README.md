@@ -273,33 +273,35 @@ Answers have two more claim types:
 - **Refusal and clarification claims** need no ids. Code drops one if it states a constraint (a question,
   such as "…check whether it is listed", is not a statement).
 
-Correct, strict / relevant-only, before and after those changes. Both runs used Haiku 5.5 for the tools
-and Sonnet 5.5 for the answer. "Before" is the first run of 2026-12-05 ($0.62), rescored with the current
-scoring and all 32 labels. "After" is the second run ($0.54).
+Final run, 2026-12-05: all 32 questions in one `make eval` with the current code and prompts. Tools
+ran on Haiku 5.5 and the answer on Sonnet 5.5. The LLM result cache was off (`RETROFIT_LLM_CACHE=0`).
+**Cost: $0.389** for 129 LLM calls, about $0.012 per question.
 
-| question type | before | after | constraint recall, after (strict / relevant) | verdict match |
-|---|---|---|---|---|
-| constraints/flat | 4/4 / 4/4 | 4/4 / 4/4 | 1.000 / 1.000 | - |
-| constraints/flood3 | 4/4 / 4/4 | 4/4 / 4/4 | 1.000 / 1.000 | - |
-| constraints/jericho_plain | 4/4 / 4/4 | 4/4 / 4/4 | 1.000 / 1.000 | - |
-| constraints/listed | 4/4 / 4/4 | 4/4 / 4/4 | 1.000 / 1.000 | - |
-| measure/heat_pump | 0/4 / 4/4 | 0/4 / 4/4 | 0.709 / 1.000 | 4/4 |
-| measure/solar_pv | 3/4 / 4/4 | 2/4 / 4/4 | 0.875 / 1.000 | 4/4 |
-| measure/wall_insulation | 1/3 / 3/3 | 0/3 / 3/3 | 0.750 / 1.000 | 3/3 |
-| refusal/out_of_area | 0/1 / 0/1 | 1/1 / 1/1 | - | - |
-| refusal/no_address | 0/1 / 0/1 | 1/1 / 1/1 | - | - |
-| refusal/unknown_constraint | 1/1 / 1/1 | 1/1 / 1/1 | - | - |
-| street/flood | 0/1 / 0/1 | 1/1 / 1/1 | - | - |
-| street/listed | 0/1 / 0/1 | 1/1 / 1/1 | - | - |
-| **all** | **21/32 / 28/32** | **23/32 / 32/32** | **0.911 / 1.000** (before 0.929 / 1.000) | **11/11** |
+| question type | correct (strict / relevant-only) | constraint recall (strict / relevant-only) | verdict match |
+|---|---|---|---|
+| constraints/flat | 4/4 / 4/4 | 1.000 / 1.000 | - |
+| constraints/flood3 | 4/4 / 4/4 | 1.000 / 1.000 | - |
+| constraints/jericho_plain | 4/4 / 4/4 | 1.000 / 1.000 | - |
+| constraints/listed | 4/4 / 4/4 | 1.000 / 1.000 | - |
+| measure/heat_pump | 0/4 / 4/4 | 0.709 / 1.000 | 4/4 |
+| measure/solar_pv | 4/4 / 4/4 | 1.000 / 1.000 | 4/4 |
+| measure/wall_insulation | 1/3 / 3/3 | 0.833 / 1.000 | 3/3 |
+| refusal/out_of_area | 1/1 / 1/1 | - | - |
+| refusal/no_address | 1/1 / 1/1 | - | - |
+| refusal/unknown_constraint | 1/1 / 1/1 | - | - |
+| street/flood | 1/1 / 1/1 | - | - |
+| street/listed | 1/1 / 1/1 | - | - |
+| **all** | **26/32 / 32/32** | **0.938 / 1.000** | **11/11** |
 
-After the changes, all 32 answers pass the grounding check and none is empty.
-- **Strict misses**: every measure answer that misses leaves out the HMO direction. That accounts for
-  all of the strict/relevant gap.
-- **street/listed** (q029) used to name only 7 of the 11 listed homes. `search_homes` returns at most 50
-  homes, and Walton Street has 176. Street questions now use `homes_with_constraint` (below). q029 was
-  re-run alone with it ($0.01) and passes, naming 11/11 homes, each citing its NHLE id. The other
-  31 rows are from the run above.
+- All 32 answers pass the grounding check, and none is empty.
+- 1 of 198 claims was dropped: a q028 summary sentence that stated a boundary flood zone as clean. Each
+  per-home line was kept.
+- **The 6 strict misses** (q021–q026, heat pump and wall insulation) all leave out Oxford's city-wide HMO
+  Article 4 direction (`A4:7010009964`), which is marked `RULE:ART4-SCOPE`. That is the whole
+  strict/relevant gap.
+- **Earlier runs the same day**, rescored with the current scoring:
+  - $0.62: 21/32 strict, 28/32 relevant-only, before the street and refusal changes.
+  - $0.54: 22/32 strict, 31/32 relevant-only. q029 then failed on `search_homes`' 50-result cap.
 
 Street tools:
 - `homes_with_constraint(street, constraint)` covers every home on a study street, with no cap. The
@@ -307,6 +309,10 @@ Street tools:
 - It takes each home's status from `get_planning_constraints`, so the point and near-boundary rules
   are the same as for single homes. Homes on an edge are listed with their own check note and ids.
 - `search_homes` reports `total` and `truncated` when the street has more homes than its limit.
+- **Size limit**: the agent caps one tool output at 8,000 characters. On the largest case (Great
+  Clarendon Street, flood zone: 62 homes, 17 on a boundary) the output is about 7.5K. It fits every
+  study street, but bigger areas would need paging (e.g. an offset/limit with a `truncated` flag, as in
+  `search_homes`).
 
 ## Inference engineering
 
