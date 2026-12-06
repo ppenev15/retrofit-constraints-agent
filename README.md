@@ -1,4 +1,29 @@
-# retrofit-constraints-agent
+# Retrofit Constraints Agent
+
+<!-- Demo poster/video link: add here once it is published (DEMO=1 synthetic mode only). -->
+
+*An LLM agent and web map that tells you which retrofit measures suit a
+home, and which planning rules stand in the way. Every claim is tied to
+a source record by code, not by prompting.*
+
+**At a glance**
+- 475 homes on six streets in Jericho and Osney Town, Oxford, built from
+  open data (OS, EPC, Historic England, planning.data.gov.uk, Environment
+  Agency) in PostGIS.
+- Heat pump, solar PV and wall insulation verdicts checked against
+  conservation areas, Article 4 directions, listed buildings and flood
+  zones, with an "on the boundary - check" rule near constraint edges.
+- Evaluation, one run of 32 questions: all verdicts correct (11/11),
+  every answer grounded (32/32), 32/32 on relevant constraints (26/32
+  strict). Total cost $0.39, about 1.2p per answer.
+- 73% cheaper per answer after model routing and trimmed tool output;
+  measured where prompt caching pays and where provider routing defeats
+  it.
+- Privacy by design: homes reach the LLM as UPRNs only, a pre-send check
+  blocks addresses, postcodes and EPC certificate numbers, and the
+  public demo runs on synthetic EPC data.
+- Built with Claude Code as the coding agent; planning rules,
+  thresholds and privacy decisions made and recorded by the author.
 
 An LLM tool-use agent that answers, for homes on six streets in Jericho and Osney Town (Oxford):
 
@@ -76,7 +101,7 @@ make data                         # download → extract → fetch constraints +
 make test                         # unit + tool tests (no LLM)
 make tools                        # every tool on 3 example homes (no LLM)
 make demo | make eval | make bench   # LLM; RETROFIT_BUDGET_USD caps spend
-make eval-labels                  # labelling CSV for the owner (see LABELLING.md)
+make eval-labels                  # labelling CSV for the author (see LABELLING.md)
 make eval-import                  # read the labelled CSV back
 make web BUDGET=0.20              # local map on http://127.0.0.1:8765 (BUDGET enables "Ask the AI")
 ```
@@ -171,7 +196,7 @@ step). It serves on 127.0.0.1 only, and there is no host option.
 
 ### Near-boundary rule (`RULE:NEAR-BOUNDARY`)
 
-A home whose UPRN point is within `NEAR_BOUNDARY_M` (config.py, **5 m, confirmed by the owner**,
+A home whose UPRN point is within `NEAR_BOUNDARY_M` (config.py, **5 m, confirmed by the author**,
 override with `RETROFIT_NEAR_BOUNDARY_M`) of the edge of a flood zone, conservation area or
 Article 4 area is reported as **"on the boundary – check"**. The report gives the distance and the side
 the data puts the home on, never a clean in/out. The UPRN point, the boundary data and the transform
@@ -191,7 +216,7 @@ each carry metre-level error: switching to OSTN15 alone moved 2 homes 1.0 m out 
     … in the data, on the boundary - check: 4.4 m outside its edge". There is no bare
     `near_boundary` status.
   - Facts cite the records and `RULE:NEAR-BOUNDARY`.
-- **Assessments** assume a boundary designation *may* apply (confirmed by the owner, including homes
+- **Assessments** assume a boundary designation *may* apply (confirmed by the author, including homes
   just outside it), so verdicts stay cautious. For example, a
   home 4.4 m outside the Jericho Article 4 area still gets "needs planning permission" for solar, with a
   boundary-check fact and `boundary_check: ["article_4"]`.
