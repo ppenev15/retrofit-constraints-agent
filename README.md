@@ -1,6 +1,8 @@
 # Retrofit Constraints Agent
 
-<!-- Demo poster/video link: add here once it is published (DEMO=1 synthetic mode only). -->
+[![Demo (synthetic EPC data): click to play](docs/media/demo-poster.png)](docs/media/demo.mp4)
+
+*Demo (synthetic EPC data): click to play*
 
 *An LLM agent and web map that tells you which retrofit measures suit a
 home, and which planning rules stand in the way. Every claim is tied to
@@ -15,7 +17,7 @@ a source record by code, not by prompting.*
   zones, with an "on the boundary - check" rule near constraint edges.
 - Evaluation, one run of 32 questions: all verdicts correct (11/11),
   every answer grounded (32/32), 32/32 on relevant constraints (26/32
-  strict). Total cost $0.39, about 1.2p per answer.
+  strict). Total cost $0.39, about 1.2¢ (US) per answer.
 - 73% cheaper per answer after model routing and trimmed tool output;
   measured where prompt caching pays and where provider routing defeats
   it.
@@ -467,3 +469,14 @@ Architecture).
 - Only homes with an EPC are in scope (addresses come from EPC records).
 
 Data sources and licences: see [DATA_LICENCES.md](DATA_LICENCES.md).
+
+## Licence
+
+Copyright (c) 2026 Zden Cold. All rights reserved.
+
+This repository is published for portfolio review only. No licence is granted to use, copy, modify,
+distribute or create derivative works from this code without the author's prior written permission.
+To request permission, open an issue on this repository.
+
+Third-party data used or referenced here remain under their own licences; see
+[DATA_LICENCES.md](DATA_LICENCES.md). Full notice: [LICENSE](LICENSE).
